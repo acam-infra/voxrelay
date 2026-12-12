@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -192,7 +193,34 @@ func TestTCPStreamMultiplexing(t *testing.T) {
 	}
 }
 
+func TestStreamWriterWriteDeadline(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	sw := NewStreamWriter(c1)
+	sw.SetWriteTimeout(50 * time.Millisecond)
+
+	env, err := NewControlEnvelope(MsgTypePing, 1, 123, PingPongPayload{ClientTsUS: 123})
+	if err != nil {
+		t.Fatalf("NewControlEnvelope failed: %v", err)
+	}
+	// Nobody reads from c2, so WriteControl must fail with a timeout rather than hanging.
+	err = sw.WriteControl(env)
+	if err == nil {
+		t.Fatalf("expected timeout error on stalled pipe")
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("expected net timeout error, got %v", err)
+	}
+}
+
 func TestXORFECSingleLossRecovery(t *testing.T) {
+	if DefaultFECGroupSize != 4 {
+		t.Fatalf("expected DefaultFECGroupSize=4, got %d", DefaultFECGroupSize)
+	}
+
 	enc := NewFECEncoder(DefaultFECGroupSize)
 	packets := make([]*AudioPacket, DefaultFECGroupSize)
 
@@ -223,13 +251,13 @@ func TestXORFECSingleLossRecovery(t *testing.T) {
 	}
 
 	if fecPkt == nil {
-		t.Fatalf("expected FEC packet after 12 data packets")
+		t.Fatalf("expected FEC packet after %d data packets", DefaultFECGroupSize)
 	}
 	if !fecPkt.IsFEC() || !fecPkt.IsDownlink() || fecPkt.Seq != 1000 {
 		t.Fatalf("unexpected FEC header: %+v", fecPkt)
 	}
 
-	// Test dropping every possible single index in the 12-packet group.
+	// Test dropping every possible single index in the 4-packet group.
 	for dropIdx := 0; dropIdx < DefaultFECGroupSize; dropIdx++ {
 		dec := NewFECDecoder()
 		for i := 0; i < DefaultFECGroupSize; i++ {
@@ -259,10 +287,11 @@ func TestXORFECSingleLossRecovery(t *testing.T) {
 		}
 	}
 
-	// Test out-of-order: FEC arrives before the final data packet, while packet #4 is missing.
+	// Test out-of-order: FEC arrives before the final data packet, while packet #1 is missing.
+	const missingIdx = 1
 	dec := NewFECDecoder()
 	for i := 0; i < DefaultFECGroupSize-1; i++ {
-		if i == 4 {
+		if i == missingIdx {
 			continue
 		}
 		dec.AddData(packets[i])
@@ -272,14 +301,47 @@ func TestXORFECSingleLossRecovery(t *testing.T) {
 		t.Fatalf("expected 0 recovered with 2 missing packets, got %d err=%v", len(rec1), err)
 	}
 	rec2 := dec.AddData(packets[DefaultFECGroupSize-1])
-	if len(rec2) != 1 || rec2[0].Seq != packets[4].Seq || !bytes.Equal(rec2[0].Payload, packets[4].Payload) {
-		t.Fatalf("expected recovery of packet 4 when final packet arrived, got %+v", rec2)
+	if len(rec2) != 1 || rec2[0].Seq != packets[missingIdx].Seq || !bytes.Equal(rec2[0].Payload, packets[missingIdx].Payload) {
+		t.Fatalf("expected recovery of packet %d when final packet arrived, got %+v", missingIdx, rec2)
+	}
+}
+
+func TestFECDecoderGroupOrderCleanup(t *testing.T) {
+	enc := NewFECEncoder(DefaultFECGroupSize)
+	dec := NewFECDecoder()
+
+	// Process 40 complete 4+1 groups (exceeding maxGroups=32) and verify groupOrder stays empty.
+	for g := 0; g < 40; g++ {
+		baseSeq := uint32(g * DefaultFECGroupSize)
+		var fecPkt *AudioPacket
+		for i := 0; i < DefaultFECGroupSize; i++ {
+			pkt := &AudioPacket{
+				Version:     ProtocolVersion,
+				Channels:    1,
+				SessionID:   1,
+				Seq:         baseSeq + uint32(i),
+				TimestampUS: uint64(baseSeq+uint32(i)) * 5000,
+				Payload:     []byte{byte(g), byte(i), 0xAA, 0x55},
+			}
+			dec.AddData(pkt)
+			if f := enc.AddPacket(pkt); f != nil {
+				fecPkt = f
+			}
+		}
+		if _, err := dec.AddFEC(fecPkt); err != nil {
+			t.Fatalf("group %d AddFEC failed: %v", g, err)
+		}
+	}
+
+	if len(dec.groups) != 0 || len(dec.groupOrder) != 0 {
+		t.Fatalf("expected 0 active groups and 0 groupOrder entries, got groups=%d groupOrder=%d",
+			len(dec.groups), len(dec.groupOrder))
 	}
 }
 
 func TestJitterBufferReorderingFECLossAndAdaptation(t *testing.T) {
 	cfg := DefaultJitterConfig()
-	cfg.InitialDelay = 20 * time.Millisecond // 4 frames @ 5ms
+	cfg.InitialDelay = 25 * time.Millisecond // 5 frames @ 5ms (fits 4+1 FEC 20ms span)
 	jb := NewJitterBuffer(cfg)
 
 	enc := NewFECEncoder(DefaultFECGroupSize)
@@ -296,28 +358,35 @@ func TestJitterBufferReorderingFECLossAndAdaptation(t *testing.T) {
 		}
 	}
 
-	// Generate 12 packets + 1 FEC packet.
-	pkts := make([]*AudioPacket, 12)
-	var fecPkt *AudioPacket
-	for i := 0; i < 12; i++ {
+	// Generate 8 packets across two 4+1 FEC groups.
+	pkts := make([]*AudioPacket, 8)
+	var fecPkts []*AudioPacket
+	for i := 0; i < 8; i++ {
 		pkts[i] = makePkt(uint32(i))
 		if f := enc.AddPacket(pkts[i]); f != nil {
-			fecPkt = f
+			fecPkts = append(fecPkts, f)
 		}
 	}
+	if len(fecPkts) != 2 {
+		t.Fatalf("expected 2 FEC packets for 8 data packets, got %d", len(fecPkts))
+	}
 
-	// Push packets 0, 2, 1, 3 (out of order) and drop packet 5 (to be recovered by FEC).
-	order := []int{0, 2, 1, 3, 4, 6, 7, 8, 9, 10, 11}
+	// Push group 0 (0..3) out-of-order with packet 1 dropped, then group 0 FEC.
+	// Push group 1 (4..7) with packet 6 dropped, then group 1 FEC.
+	order := []int{0, 3, 2}
 	for idx, seqIdx := range order {
-		// Inject mild jitter on arrival timestamps.
 		jitterOffset := time.Duration((idx%3)*2) * time.Millisecond
 		jb.PushAt(pkts[seqIdx], baseTime.Add(time.Duration(seqIdx)*5*time.Millisecond+jitterOffset))
 	}
-	// Feed FEC packet to recover missing packet #5 before it is popped.
-	jb.PushAt(fecPkt, baseTime.Add(62*time.Millisecond))
+	jb.PushAt(fecPkts[0], baseTime.Add(21*time.Millisecond))
 
-	// Pop all 12 packets in strict sequence order 0..11.
-	for wantSeq := uint32(0); wantSeq < 12; wantSeq++ {
+	for _, seqIdx := range []int{4, 5, 7} {
+		jb.PushAt(pkts[seqIdx], baseTime.Add(time.Duration(seqIdx)*5*time.Millisecond))
+	}
+	jb.PushAt(fecPkts[1], baseTime.Add(41*time.Millisecond))
+
+	// Pop all 8 packets in strict sequence order 0..7.
+	for wantSeq := uint32(0); wantSeq < 8; wantSeq++ {
 		got, ok := jb.Pop()
 		if !ok {
 			t.Fatalf("expected packet %d, got nil", wantSeq)
@@ -333,26 +402,26 @@ func TestJitterBufferReorderingFECLossAndAdaptation(t *testing.T) {
 	// Push a stale packet (seq 2) and verify it is dropped as late.
 	jb.PushAt(pkts[2], baseTime.Add(100*time.Millisecond))
 
-	// Push packets 12, 14, 15, 16 (dropping 13 without FEC) and pop to verify loss counting.
-	for _, seq := range []uint32{12, 14, 15, 16} {
+	// Push packets 8, 10, 11, 12 (dropping 9 without FEC) and pop to verify loss counting.
+	for _, seq := range []uint32{8, 10, 11, 12} {
 		jb.PushAt(makePkt(seq), baseTime.Add(time.Duration(seq)*5*time.Millisecond))
 	}
-	p12, ok := jb.Pop()
-	if !ok || p12.Seq != 12 {
-		t.Fatalf("expected seq 12, got %+v ok=%v", p12, ok)
+	p8, ok := jb.Pop()
+	if !ok || p8.Seq != 8 {
+		t.Fatalf("expected seq 8, got %+v ok=%v", p8, ok)
 	}
-	// Slot 13 is missing -> Pop returns (nil, false) and records loss.
-	if p13, ok := jb.Pop(); ok || p13 != nil {
-		t.Fatalf("expected concealed slot for missing seq 13, got %+v", p13)
+	// Slot 9 is missing -> Pop returns (nil, false) and records loss.
+	if p9, ok := jb.Pop(); ok || p9 != nil {
+		t.Fatalf("expected concealed slot for missing seq 9, got %+v", p9)
 	}
-	p14, ok := jb.Pop()
-	if !ok || p14.Seq != 14 {
-		t.Fatalf("expected seq 14 after missing 13, got %+v ok=%v", p14, ok)
+	p10, ok := jb.Pop()
+	if !ok || p10.Seq != 10 {
+		t.Fatalf("expected seq 10 after missing 9, got %+v ok=%v", p10, ok)
 	}
 
 	stats := jb.Stats()
-	if stats.FECRecovered != 1 {
-		t.Fatalf("expected 1 FEC recovery, got %d", stats.FECRecovered)
+	if stats.FECRecovered != 2 {
+		t.Fatalf("expected 2 FEC recoveries, got %d", stats.FECRecovered)
 	}
 	if stats.LateDropped != 1 {
 		t.Fatalf("expected 1 late dropped packet, got %d", stats.LateDropped)
@@ -362,5 +431,34 @@ func TestJitterBufferReorderingFECLossAndAdaptation(t *testing.T) {
 	}
 	if stats.TargetDelayMS < 20 || stats.TargetDelayMS > 60 {
 		t.Fatalf("target delay out of [20, 60]ms bounds: %.2fms", stats.TargetDelayMS)
+	}
+}
+
+func TestJitterBufferNTPClockStepClamp(t *testing.T) {
+	jb := NewJitterBuffer(DefaultJitterConfig())
+	baseTime := time.Unix(1700000000, 0)
+
+	makePkt := func(seq uint32) *AudioPacket {
+		return &AudioPacket{
+			Version:     ProtocolVersion,
+			Channels:    1,
+			SessionID:   1,
+			Seq:         seq,
+			TimestampUS: uint64(seq) * 5000,
+			Payload:     []byte{1, 2, 3, 4},
+		}
+	}
+
+	jb.PushAt(makePkt(0), baseTime)
+	// Simulate a huge +10s NTP wall-clock jump on packet 1.
+	jb.PushAt(makePkt(1), baseTime.Add(10*time.Second+5*time.Millisecond))
+	// Simulate a huge -10s NTP wall-clock jump on packet 2.
+	jb.PushAt(makePkt(2), baseTime.Add(10*time.Millisecond))
+
+	stats := jb.Stats()
+	// With +/-500ms clamp, two max steps yield at most ~60.6ms jitter (well under 100ms),
+	// whereas unclamped 10s steps would exceed 1,200ms.
+	if stats.JitterMS > 100.0 {
+		t.Fatalf("expected NTP clock step jitter to be clamped below 100ms, got %.2fms", stats.JitterMS)
 	}
 }

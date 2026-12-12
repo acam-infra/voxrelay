@@ -6,13 +6,13 @@ VoxRelay is a low-latency, full-duplex audio bridge between an Android mobile de
 
 | Channel | Protocol | Default Port | Purpose |
 | :--- | :--- | :--- | :--- |
-| Control (+ optional TCP Audio) | TCP | `19554` | Session handshake, mute/gain control, ping/pong, stats, and multiplexed audio in TCP-only / USB mode |
-| Audio Data + FEC | UDP | `19555` | Low-latency unfragmented audio datagrams and 12+1 XOR FEC parity packets |
+| Control (+ optional TCP Audio) | TCP | `19554` | Session handshake, mute/gain control, bidirectional ping/pong & stats, and multiplexed audio in TCP-only / USB mode |
+| Audio Data + FEC | UDP | `19555` | Low-latency unfragmented audio datagrams and 4+1 XOR FEC parity packets |
 
 Two transport modes are supported and negotiated during the `hello` / `hello_ack` handshake:
 
-1. **UDP Mode (`"transport": "udp"`)** — Default over Wi-Fi / LAN. Control messages travel over TCP (`19554`), while audio and FEC packets travel over UDP (`19555`). The desktop server automatically learns the mobile client's UDP 4-tuple (`ip:port`) upon receiving the first valid uplink audio packet or zero-length UDP punch packet carrying the negotiated `session_id`.
-2. **TCP Mode (`"transport": "tcp"`)** — Designed for USB tethering via `adb reverse tcp:19554 tcp:19554` or restrictive networks where UDP is blocked. Both control frames (`VXRC`) and binary audio/FEC frames (`VXRA`) are multiplexed on the single TCP connection.
+1. **UDP Mode (`"transport": "udp"`)** — Default over Wi-Fi / LAN. Control messages travel over TCP (`19554`), while audio and 4+1 XOR FEC packets travel over UDP (`19555`). The desktop server automatically learns the mobile client's UDP 4-tuple (`ip:port`) upon receiving the first valid uplink audio packet or zero-length UDP punch packet carrying the negotiated `session_id`.
+2. **TCP Mode (`"transport": "tcp"`)** — Designed for USB tethering via `adb reverse tcp:19554 tcp:19554` or restrictive networks where UDP is blocked. Both control frames (`VXRC`) and binary audio frames (`VXRA`) are multiplexed on the single TCP connection. XOR FEC encoding and decoding are **disabled** in TCP mode because TCP already guarantees reliable, in-order delivery.
 
 All multi-byte integer fields in binary headers are **Big-Endian (network byte order)**. Raw PCM16 audio samples inside payloads are **Little-Endian (`PCM16LE`)** to match native Android `AudioRecord`/`AudioTrack` and desktop audio APIs without byte-swapping.
 
@@ -24,6 +24,8 @@ Every frame on the TCP stream begins with a 4-byte ASCII magic signature that un
 
 - `0x56585243` (`"VXRC"`): JSON Control Frame
 - `0x56585241` (`"VXRA"`): Binary Audio / FEC Frame (identical to UDP datagram format)
+
+To prevent vanished Wi-Fi peers from stalling audio callbacks or hanging sockets, TCP frame writes enforce a **2 s write deadline** (`DefaultTCPWriteTimeout`).
 
 ### 2.1 Control Frame (`VXRC`)
 
@@ -77,7 +79,7 @@ Every frame on the TCP stream begins with a 4-byte ASCII magic signature that un
    }
    ```
 
-3. **`control`** (Bidirectional state synchronization):
+3. **`control`** (Bidirectional state synchronization, **single DSP owner**):
    ```json
    {
      "mic_enabled": true,
@@ -88,18 +90,20 @@ Every frame on the TCP stream begins with a 4-byte ASCII magic signature that un
      "speaker_volume": 1.0
    }
    ```
+   - **Single DSP Owner Rule**: The **Android client** is the sole DSP owner for `mic_gain_db` (applied on mobile microphone capture before uplink transmission) and `speaker_volume` (applied on mobile speaker playback after downlink reception). The desktop host synchronizes and persists control state bidirectionally via `control` frames without double-applying gain or volume scaling.
 
-4. **`ping` / `pong`** (Bidirectional heartbeat every 500 ms for RTT estimation):
+4. **`ping` / `pong`** (Bidirectional heartbeat every 500 ms for RTT estimation & liveness):
    ```json
    {
      "client_ts_us": 1734000000000000,
      "server_ts_us": 1734000000001250
    }
    ```
-   - Initiator sends `ping` with `client_ts_us` set to its monotonic/wall clock in microseconds (`server_ts_us: 0`).
-   - Responder immediately replies with `pong` echoing `client_ts_us` unchanged and populating `server_ts_us` with its local microsecond timestamp.
+   - Either peer may initiate `ping` with `client_ts_us` set to its monotonic/wall clock in microseconds (`server_ts_us: 0`).
+   - The responder immediately replies with `pong` echoing `client_ts_us` unchanged and populating `server_ts_us` with its local microsecond timestamp.
+   - If no `pong` is received within **4 s**, the server terminates the dead session cleanly.
 
-5. **`stats`** (Periodic telemetry every 1 s):
+5. **`stats`** (Bidirectional periodic telemetry every 1 s):
    ```json
    {
      "rtt_ms": 4.2,
@@ -110,6 +114,8 @@ Every frame on the TCP stream begins with a 4-byte ASCII magic signature that un
      "downlink_rms": 0.145
    }
    ```
+   - **Server -> Client**: Publishes measured RTT, uplink loss/jitter (from the desktop uplink jitter buffer), latest client-reported downlink loss, and uplink/downlink RMS levels.
+   - **Client -> Server**: Reports observed `downlink_loss_pct` and `downlink_rms` from the Android downlink jitter buffer so the desktop UI displays end-to-end link health.
 
 ---
 
@@ -152,9 +158,9 @@ Bit:    7   6   5   4 | 3   2   1   0
 
 ---
 
-## 4. Forward Error Correction (12+1 XOR FEC)
+## 4. Forward Error Correction (4+1 XOR FEC)
 
-To recover from isolated Wi-Fi packet drops without retransmission latency, senders emit 1 XOR parity packet for every `G = 12` consecutive audio packets (`~8.3%` overhead).
+To recover from isolated Wi-Fi packet drops without retransmission latency, UDP-mode senders emit 1 XOR parity packet for every `G = 4` consecutive audio packets (`25%` overhead, 20 ms group span at 5 ms/frame so parity arrives before the 25 ms default jitter buffer playout deadline). FEC is disabled in TCP mode.
 
 ### 4.1 FEC Packet Header
 
@@ -168,11 +174,11 @@ To recover from isolated Wi-Fi packet drops without retransmission latency, send
 
 | Byte Offset | Size | Type | Description |
 | :--- | :--- | :--- | :--- |
-| `0` | 1 B | `uint8` | `groupSize` (default `12`, valid `1..255`) |
+| `0` | 1 B | `uint8` | `groupSize` (default `4`, valid `1..255`) |
 | `1 .. 1 + 2*G` | `2*G` B | `G` x `uint16` BE | Original `PayloadLen` of each packet `0..G-1` in the group |
 | `1 + 2*G .. end` | `maxLen` B | `[]byte` | Byte-wise XOR of all `G` payloads (shorter payloads zero-padded to `maxLen`) |
 
-For 5 ms stereo PCM (`960 B`) with `G = 12`, the FEC payload is `1 + 24 + 960 = 985 B` (`1009 B` total UDP datagram).
+For 5 ms stereo PCM (`960 B`) with `G = 4`, the FEC payload is `1 + 8 + 960 = 969 B` (`993 B` total UDP datagram).
 
 ### 4.3 Single-Loss Recovery
 
@@ -186,13 +192,13 @@ If exactly 1 packet `k` in `[groupStartSeq, groupStartSeq + G - 1]` is missing w
 
 ## 5. Adaptive Jitter Buffer
 
-Receivers buffer incoming audio frames to absorb network jitter while bounding latency:
+Both the Android downlink receiver and the desktop UDP uplink receiver buffer incoming audio frames to absorb network jitter while bounding latency:
 
 - **Target Delay Window**: `20 ms` minimum to `60 ms` maximum (default initial `25 ms`, i.e. 5 frames at 5 ms/frame).
-- **Jitter Estimator**: RFC 3550 interarrival jitter `J += (|D| - J) / 16`, where `D = (arrival_i - arrival_{i-1}) - (ts_i - ts_{i-1})`.
+- **Jitter Estimator**: RFC 3550 interarrival jitter `J += (|D| - J) / 16`, where `D = clamp((arrival_i - arrival_{i-1}) - (ts_i - ts_{i-1}), -500ms, +500ms)` to protect against NTP clock steps.
 - **Adaptation**: Target delay tracks `clamp(20ms, 60ms, 20ms + 2.5 * J)`, expanding quickly on jitter bursts and decaying gently when the link stabilizes.
 - **Reordering & Stale Drop**: Out-of-order packets ahead of `nextPlaySeq` are placed into their sequence slot; packets with `Seq < nextPlaySeq` (wrap-safe signed 32-bit comparison) are dropped as late.
-- **FEC Integration**: Incoming data and FEC packets feed the `FECDecoder`; recovered packets that are still ahead of `nextPlaySeq` are inserted directly into the playout buffer.
+- **FEC Integration**: Incoming data and 4+1 FEC packets feed the `FECDecoder`; recovered packets that are still ahead of `nextPlaySeq` are inserted directly into the playout buffer before their playout deadline.
 
 ---
 
@@ -201,9 +207,9 @@ Receivers buffer incoming audio frames to absorb network jitter while bounding l
 1. **TCP Connect & Handshake**: Client connects to TCP `19554` and sends `hello`. Server generates a non-zero random `uint32` `session_id` and replies with `hello_ack`.
 2. **UDP Peer Learning (UDP Mode)**: Client sends a zero-length `VXRA` punch packet (or initial uplink audio packet) to UDP `19555` carrying `session_id`. Server binds the client's UDP source address to the session and begins transmitting downlink audio to that address.
 3. **Full-Duplex Streaming**:
-   - Uplink: Mobile Mic -> `VXRA` (`Direction = 0`) -> Desktop Server.
-   - Downlink: Desktop Audio -> `VXRA` (`Direction = 1`) -> Mobile Speaker.
-4. **Heartbeat & Telemetry**:
-   - Server sends `ping` every `500 ms`; client replies with `pong`.
-   - Server emits `stats` every `1 s` with RTT, uplink loss/jitter, downlink loss, and RMS levels.
-5. **Teardown**: Closing the TCP connection terminates the session cleanly on both sides.
+   - Uplink: Mobile Mic (with Android-owned `mic_gain_db`) -> `VXRA` (`Direction = 0`) -> Desktop Server (reordered + 4+1 FEC recovered via uplink JitterBuffer in UDP mode).
+   - Downlink: Desktop Audio -> `VXRA` (`Direction = 1`) -> Mobile Speaker (reordered + 4+1 FEC recovered via downlink JitterBuffer in UDP mode, with Android-owned `speaker_volume`).
+4. **Bidirectional Heartbeat & Telemetry**:
+   - Both sides support `ping` / `pong` every `500 ms` for RTT estimation; missing `pong` replies for `4 s` terminate the dead session.
+   - Both sides exchange `stats` every `1 s` (server publishes RTT, uplink loss/jitter, downlink loss, and RMS; client reports downlink loss and RMS).
+5. **Teardown**: Closing the TCP connection (or hitting a 2 s write deadline / 4 s pong timeout) terminates the session cleanly on both sides.

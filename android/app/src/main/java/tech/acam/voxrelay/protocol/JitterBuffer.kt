@@ -17,7 +17,8 @@ data class JitterStats(
 
 /**
  * Adaptive jitter buffer (20-60 ms) for downlink PC -> Mobile Speaker PCM16LE playback.
- * Supports sequence reordering, 12+1 XOR FEC single-loss recovery, and smooth fade-out PLC.
+ * Supports sequence reordering, 4+1 XOR FEC single-loss recovery, underrun recovery,
+ * and smooth fade-out PLC.
  */
 class JitterBuffer(
     private val frameMs: Int = WireConstants.DEFAULT_FRAME_MS,
@@ -28,7 +29,8 @@ class JitterBuffer(
 ) {
     private val minFrames: Int = max(1, minDelayMs / frameMs)
     private val maxFrames: Int = max(minFrames, maxDelayMs / frameMs)
-    private var targetFrames: Int = (initialDelayMs / frameMs).coerceIn(minFrames, maxFrames)
+    private val initialFrames: Int = (initialDelayMs / frameMs).coerceIn(minFrames, maxFrames)
+    private var targetFrames: Int = initialFrames
 
     private val lock = Any()
 
@@ -47,6 +49,7 @@ class JitterBuffer(
 
     private var lastGoodFrame: ByteArray? = null
     private var consecutiveLosses: Int = 0
+    private var consecutiveUnderruns: Int = 0
     private var steadyFramesCount: Int = 0
 
     // Inter-arrival jitter estimator (RFC 3550 style, in ms).
@@ -68,6 +71,7 @@ class JitterBuffer(
         nextPlaySeq = 0L
         lastGoodFrame = null
         consecutiveLosses = 0
+        consecutiveUnderruns = 0
         steadyFramesCount = 0
         lastArrivalMs = -1.0
         lastPacketTsMs = -1.0
@@ -75,7 +79,7 @@ class JitterBuffer(
         totalReceived = 0L
         totalLost = 0L
         recoveredFecPackets = 0L
-        targetFrames = minFrames + 1
+        targetFrames = initialFrames
     }
 
     fun pushPacket(packet: AudioPacket, arrivalTimeMs: Double = System.nanoTime() / 1_000_000.0) {
@@ -107,6 +111,7 @@ class JitterBuffer(
             }
             if (prebuffering && playoutQueue.size >= targetFrames) {
                 prebuffering = false
+                consecutiveUnderruns = 0
             }
         } else {
             // Arrived too late for playback, but still useful for FEC recovery of later packets.
@@ -134,23 +139,27 @@ class JitterBuffer(
     /**
      * Pops the next PCM16LE frame for AudioTrack playback.
      * Returns PLC fade-out or silence if prebuffering or if the frame is missing.
+     *
+     * Only increments [nextPlaySeq] when the expected frame is present OR newer packets exist
+     * in [playoutQueue]. On a true empty-buffer underrun, holds [nextPlaySeq] so resuming
+     * packets are not discarded as late, and re-enters prebuffering after 3 consecutive underruns.
      */
     fun popFrame(): ByteArray = synchronized(lock) {
         if (!initialized || prebuffering) {
             return ByteArray(expectedFrameBytes)
         }
 
-        // Attempt last-chance FEC recovery before declaring a loss.
+        // Attempt last-chance FEC recovery before declaring a loss or underrun.
         if (!playoutQueue.containsKey(nextPlaySeq)) {
             tryRecoverPendingFecLocked()
         }
 
         val frame = playoutQueue.remove(nextPlaySeq)
-        nextPlaySeq = (nextPlaySeq + 1L) and 0xFFFFFFFFL
-
         if (frame != null) {
+            nextPlaySeq = (nextPlaySeq + 1L) and 0xFFFFFFFFL
             lastGoodFrame = frame
             consecutiveLosses = 0
+            consecutiveUnderruns = 0
             steadyFramesCount++
             // Slowly decay target buffer depth when stream is steady.
             if (steadyFramesCount >= 200) {
@@ -164,7 +173,10 @@ class JitterBuffer(
             return frame
         }
 
-        // Frame missing -> PLC concealment + adaptive target increase.
+        // Determine if newer packets exist ahead in the queue (true packet loss vs empty underrun).
+        val highestSeq = playoutQueue.keys.maxWithOrNull { a, b -> seqDiff(a, b) }
+        val hasNewerPackets = highestSeq != null && seqDiff(highestSeq, nextPlaySeq) > 0
+
         totalLost++
         consecutiveLosses++
         steadyFramesCount = 0
@@ -173,14 +185,26 @@ class JitterBuffer(
             targetFrames = min(maxFrames, targetFrames + 1)
         }
 
-        // If we hit a sustained gap (e.g. > 8 consecutive misses) and packets exist further ahead,
-        // fast-forward to the earliest available buffered packet.
-        if (consecutiveLosses >= 8 && playoutQueue.isNotEmpty()) {
-            val earliest = playoutQueue.keys.minWithOrNull { a, b -> seqDiff(a, b) }
-            if (earliest != null) {
-                nextPlaySeq = earliest
-                prebuffering = playoutQueue.size < targetFrames
-                consecutiveLosses = 0
+        if (hasNewerPackets) {
+            nextPlaySeq = (nextPlaySeq + 1L) and 0xFFFFFFFFL
+            consecutiveUnderruns = 0
+
+            // If we hit a sustained gap (e.g. >= 8 consecutive misses) and packets exist ahead,
+            // fast-forward to the earliest available buffered packet.
+            if (consecutiveLosses >= 8 && playoutQueue.isNotEmpty()) {
+                val earliest = playoutQueue.keys.minWithOrNull { a, b -> seqDiff(a, b) }
+                if (earliest != null) {
+                    nextPlaySeq = earliest
+                    prebuffering = playoutQueue.size < targetFrames
+                    consecutiveLosses = 0
+                }
+            }
+        } else {
+            // True empty-buffer underrun: hold nextPlaySeq so incoming stream resumes cleanly.
+            consecutiveUnderruns++
+            if (consecutiveUnderruns >= 3) {
+                prebuffering = true
+                consecutiveUnderruns = 0
             }
         }
 
@@ -231,6 +255,7 @@ class JitterBuffer(
                     totalReceived++
                     if (prebuffering && playoutQueue.size >= targetFrames) {
                         prebuffering = false
+                        consecutiveUnderruns = 0
                     }
                 }
                 resolvedKeys.add(baseSeq)
@@ -270,11 +295,14 @@ class JitterBuffer(
 
     /**
      * Smooth exponential fade-out of the last good PCM16LE frame for up to 6 consecutive losses,
-     * followed by digital silence.
+     * followed by digital silence. Guards against lossRun <= 0 to prevent gain > 1.0 pop artifacts.
      */
-    private fun concealMissingFrame(lossRun: Int): ByteArray {
+    internal fun concealMissingFrame(lossRun: Int): ByteArray {
+        if (lossRun <= 0 || lossRun > 6) {
+            return ByteArray(expectedFrameBytes)
+        }
         val prev = lastGoodFrame
-        if (prev == null || prev.size < 2 || lossRun > 6) {
+        if (prev == null || prev.size < 2) {
             return ByteArray(expectedFrameBytes)
         }
         val out = ByteArray(prev.size)

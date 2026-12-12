@@ -23,7 +23,7 @@ func main() {
 	listDevices := flag.Bool("list-devices", false, "List active audio render endpoints and exit")
 	virtualMic := flag.String("virtual-mic", "", "Virtual microphone render endpoint name or ID substring")
 	loopback := flag.String("loopback", "", "Loopback render endpoint name or ID substring (empty = system default)")
-	micGain := flag.Float64("mic-gain", 0.0, "Initial microphone gain in dB (-24 to +24)")
+	micGain := flag.Float64("mic-gain", 0.0, "Initial microphone gain in dB (-12 to +18)")
 	noMic := flag.Bool("no-mic", false, "Disable mobile mic -> PC virtual mic path")
 	noSpeaker := flag.Bool("no-speaker", false, "Disable PC speaker -> mobile speaker path")
 	flag.Parse()

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 const (
@@ -59,7 +60,10 @@ const (
 	DefaultMicChannels     = 1
 	DefaultSpeakerChannels = 2
 	DefaultFrameMS         = 5
-	DefaultFECGroupSize    = 12
+	DefaultFECGroupSize    = 4
+
+	// DefaultTCPWriteTimeout bounds blocking writes on stalled TCP connections.
+	DefaultTCPWriteTimeout = 2 * time.Second
 )
 
 var (
@@ -440,18 +444,43 @@ func (r *StreamReader) ReadFrame() (*StreamFrame, error) {
 	}
 }
 
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
 // StreamWriter writes multiplexed VXRC control frames and VXRA audio frames safely from multiple goroutines.
 type StreamWriter struct {
-	mu       sync.Mutex
-	w        io.Writer
-	audioBuf []byte
+	mu           sync.Mutex
+	w            io.Writer
+	audioBuf     []byte
+	writeTimeout time.Duration
 }
 
 // NewStreamWriter creates a synchronized multiplexed frame writer over w.
+// When w supports SetWriteDeadline (such as net.Conn), a default 2s write deadline
+// is applied to every frame write so stalled peers cannot hang callers indefinitely.
 func NewStreamWriter(w io.Writer) *StreamWriter {
 	return &StreamWriter{
-		w:        w,
-		audioBuf: make([]byte, AudioHeaderSize+MaxAudioPayload),
+		w:            w,
+		audioBuf:     make([]byte, AudioHeaderSize+MaxAudioPayload),
+		writeTimeout: DefaultTCPWriteTimeout,
+	}
+}
+
+// SetWriteTimeout overrides the per-write deadline applied to connections supporting SetWriteDeadline.
+// A non-positive duration disables write deadlines.
+func (w *StreamWriter) SetWriteTimeout(d time.Duration) {
+	w.mu.Lock()
+	w.writeTimeout = d
+	w.mu.Unlock()
+}
+
+func (w *StreamWriter) applyWriteDeadlineLocked() {
+	if w.writeTimeout <= 0 {
+		return
+	}
+	if wd, ok := w.w.(writeDeadliner); ok {
+		_ = wd.SetWriteDeadline(time.Now().Add(w.writeTimeout))
 	}
 }
 
@@ -463,6 +492,7 @@ func (w *StreamWriter) WriteControl(env *ControlEnvelope) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.applyWriteDeadlineLocked()
 	return writeAll(w.w, frame)
 }
 
@@ -474,6 +504,7 @@ func (w *StreamWriter) WriteAudio(pkt *AudioPacket) error {
 	if err != nil {
 		return err
 	}
+	w.applyWriteDeadlineLocked()
 	return writeAll(w.w, w.audioBuf[:n])
 }
 

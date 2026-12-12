@@ -130,6 +130,23 @@ class ProtocolTest {
     }
 
     @Test
+    fun fecEncoder_defaultGroupSizeIsFour() {
+        assertEquals(4, FecConstants.DEFAULT_FEC_GROUP_SIZE)
+        assertEquals(4, FecConstants.DEFAULT_GROUP_SIZE)
+
+        val encoder = FecEncoder()
+        assertEquals(4, encoder.groupSize)
+        var block: FecBlock? = null
+        for (i in 0 until 4) {
+            block = encoder.addPacket(10L + i, ByteArray(480) { ((i + it) and 0xFF).toByte() })
+            if (i < 3) assertNull(block)
+        }
+        assertNotNull(block)
+        assertEquals(10L, block!!.baseSeq)
+        assertEquals(4, block.groupSize)
+    }
+
+    @Test
     fun fecEncoderAndDecoder_recoversSingleLossWithExactWireLayout() {
         val encoder = FecEncoder(groupSize = 12)
         val packets = ArrayList<ByteArray>(12)
@@ -267,5 +284,90 @@ class ProtocolTest {
             silent = jb.popFrame()
         }
         assertArrayEquals(ByteArray(16), silent)
+    }
+
+    @Test
+    fun jitterBuffer_recoversFromUnderrunWithoutPermanentSilence() {
+        val jb = JitterBuffer(
+            frameMs = 5,
+            expectedFrameBytes = 16,
+            minDelayMs = 10,
+            maxDelayMs = 30,
+            initialDelayMs = 10
+        )
+
+        fun makeTaggedFrame(tag: Int): ByteArray {
+            val sample = (1000 + tag * 100)
+            val bytes = ByteArray(16)
+            for (i in 0 until 8) {
+                bytes[i * 2] = (sample and 0xFF).toByte()
+                bytes[i * 2 + 1] = ((sample ushr 8) and 0xFF).toByte()
+            }
+            return bytes
+        }
+
+        // Initial 2 frames exit prebuffering (targetFrames = 2).
+        val f0 = makeTaggedFrame(0)
+        val f1 = makeTaggedFrame(1)
+        jb.pushAudio(AudioPacket(flags = WireConstants.FLAG_DIRECTION_DOWNLINK, channels = 2, sessionId = 1L, seq = 0L, timestampUs = 0L, payload = f0), 0.0)
+        jb.pushAudio(AudioPacket(flags = WireConstants.FLAG_DIRECTION_DOWNLINK, channels = 2, sessionId = 1L, seq = 1L, timestampUs = 5000L, payload = f1), 5.0)
+
+        assertArrayEquals(f0, jb.popFrame())
+        assertArrayEquals(f1, jb.popFrame())
+
+        // Simulate a 10-frame (50 ms) empty-buffer underrun: nextPlaySeq must be held at 2
+        // and prebuffering re-entered after 3 consecutive underruns.
+        repeat(10) {
+            jb.popFrame()
+        }
+
+        // Sender resumes cleanly at seq = 2..7 (enough to satisfy expanded targetFrames <= 6).
+        val resumed = (2..7).map { seq -> seq to makeTaggedFrame(seq) }
+        for ((seq, payload) in resumed) {
+            jb.pushAudio(
+                AudioPacket(
+                    flags = WireConstants.FLAG_DIRECTION_DOWNLINK,
+                    channels = 2,
+                    sessionId = 1L,
+                    seq = seq.toLong(),
+                    timestampUs = seq * 5000L,
+                    payload = payload
+                ),
+                arrivalTimeMs = 100.0 + seq * 5.0
+            )
+        }
+
+        // Playout must resume with seq 2..7 verbatim instead of permanent silence.
+        for ((seq, payload) in resumed) {
+            assertArrayEquals("Expected resumed frame at seq $seq", payload, jb.popFrame())
+        }
+    }
+
+    @Test
+    fun jitterBuffer_concealMissingFrameZeroReturnsSilence() {
+        val jb = JitterBuffer(
+            frameMs = 5,
+            expectedFrameBytes = 16,
+            minDelayMs = 10,
+            maxDelayMs = 60,
+            initialDelayMs = 10
+        )
+
+        val tone = ByteArray(16)
+        for (i in 0 until 8) {
+            tone[i * 2] = (12000 and 0xFF).toByte()
+            tone[i * 2 + 1] = ((12000 ushr 8) and 0xFF).toByte()
+        }
+
+        // Populate lastGoodFrame with non-zero audio.
+        jb.pushAudio(AudioPacket(flags = WireConstants.FLAG_DIRECTION_DOWNLINK, channels = 2, sessionId = 1L, seq = 0L, timestampUs = 0L, payload = tone), 0.0)
+        jb.pushAudio(AudioPacket(flags = WireConstants.FLAG_DIRECTION_DOWNLINK, channels = 2, sessionId = 1L, seq = 1L, timestampUs = 5000L, payload = tone), 5.0)
+        assertArrayEquals(tone, jb.popFrame())
+
+        // lossRun <= 0 (including 0) and > 6 must return pure digital silence (no +39% gain pop).
+        val silence = ByteArray(16)
+        assertArrayEquals(silence, jb.concealMissingFrame(0))
+        assertArrayEquals(silence, jb.concealMissingFrame(-1))
+        assertArrayEquals(silence, jb.concealMissingFrame(7))
     }
 }

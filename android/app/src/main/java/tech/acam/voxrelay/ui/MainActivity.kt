@@ -74,12 +74,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import tech.acam.voxrelay.protocol.WireConstants
 import tech.acam.voxrelay.service.ConnectionMode
 import tech.acam.voxrelay.service.ConnectionStatus
 import tech.acam.voxrelay.service.RelayUiState
 import tech.acam.voxrelay.service.VoxRelayService
+import kotlin.math.log10
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -111,28 +114,63 @@ private fun VoxRelayTheme(content: @Composable () -> Unit) {
 @Composable
 private fun VoxRelayDashboard() {
     val context = LocalContext.current
+    // Collect ONLY low-frequency control/connection state here; 20 Hz telemetry is isolated in leaf composables.
     val state by VoxRelayService.uiState.collectAsStateWithLifecycle()
 
-    var wifiHostInput by remember { mutableStateOf(state.host.ifBlank { "192.168.1.100" }) }
+    var wifiHostInput by remember { mutableStateOf(state.wifiHost.ifBlank { "192.168.1.100" }) }
     var portInput by remember { mutableStateOf(state.tcpPort.toString()) }
+    var pendingConnectAfterPermission by remember { mutableStateOf(false) }
 
-    var hasAudioPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-        )
+    fun checkAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    var hasAudioPermission by remember { mutableStateOf(checkAudioPermission()) }
+
+    fun triggerConnect() {
+        val host = if (state.mode == ConnectionMode.USB_TCP) {
+            "127.0.0.1"
+        } else {
+            wifiHostInput.trim().ifBlank { "192.168.1.100" }
+        }
+        val port = portInput.toIntOrNull()?.coerceIn(1, 65535)
+            ?: WireConstants.DEFAULT_TCP_PORT
+        VoxRelayService.setError(null)
+        VoxRelayService.connect(context, state.mode, host, port)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        hasAudioPermission = results[Manifest.permission.RECORD_AUDIO] == true ||
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
+        val granted = results[Manifest.permission.RECORD_AUDIO] == true || checkAudioPermission()
+        val wasGrantedBefore = hasAudioPermission
+        hasAudioPermission = granted
+        if (granted && !wasGrantedBefore) {
+            VoxRelayService.onAudioPermissionGranted()
+        }
+        if (pendingConnectAfterPermission) {
+            pendingConnectAfterPermission = false
+            if (granted) {
+                triggerConnect()
+            } else {
+                VoxRelayService.setError(
+                    "Microphone permission is required while Mobile Mic is enabled. " +
+                        "Grant permission or disable Mobile Mic for speaker-only mode."
+                )
+            }
+        }
+    }
+
+    // Refresh RECORD_AUDIO permission state whenever the activity resumes (e.g. after Settings).
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        val granted = checkAudioPermission()
+        if (granted && !hasAudioPermission) {
+            VoxRelayService.onAudioPermissionGranted()
+        }
+        hasAudioPermission = granted
     }
 
     LaunchedEffect(Unit) {
@@ -210,7 +248,7 @@ private fun VoxRelayDashboard() {
                 },
                 onHostChanged = {
                     wifiHostInput = it
-                    VoxRelayService.setHost(it)
+                    VoxRelayService.setWifiHost(it)
                 },
                 onPortChanged = {
                     portInput = it.filter { ch -> ch.isDigit() }.take(5)
@@ -221,23 +259,31 @@ private fun VoxRelayDashboard() {
                 },
                 onConnectClick = {
                     if (isActive) {
+                        pendingConnectAfterPermission = false
                         VoxRelayService.disconnect(context)
-                    } else {
-                        val host = if (state.mode == ConnectionMode.USB_TCP) {
-                            "127.0.0.1"
-                        } else {
-                            wifiHostInput.trim().ifBlank { "192.168.1.100" }
+                    } else if (state.micEnabled && !hasAudioPermission) {
+                        pendingConnectAfterPermission = true
+                        val perms = buildList {
+                            add(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
                         }
-                        val port = portInput.toIntOrNull()?.coerceIn(1, 65535)
-                            ?: WireConstants.DEFAULT_TCP_PORT
-                        VoxRelayService.connect(context, state.mode, host, port)
+                        permissionLauncher.launch(perms.toTypedArray())
+                    } else {
+                        triggerConnect()
                     }
                 }
             )
 
             AudioRoutingCard(state = state)
 
-            TelemetryCard(state = state)
+            TelemetryCard(sessionId = state.sessionId)
 
             if (!state.lastError.isNullOrBlank()) {
                 Surface(
@@ -487,7 +533,7 @@ private fun AudioRoutingCard(state: RelayUiState) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "48 kHz Mono • Gain ${"%+.1f".format(state.micGainDb)} dB",
+                                text = "48 kHz Mono \u2022 Gain ${"%+.1f".format(state.micGainDb)} dB",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -499,15 +545,12 @@ private fun AudioRoutingCard(state: RelayUiState) {
                     )
                 }
 
-                RmsLevelBar(
-                    label = "Uplink Level",
-                    rms = state.uplinkRms,
-                    active = state.micEnabled && !state.micMuted
-                )
+                UplinkLevelMeter(active = state.micEnabled && !state.micMuted)
 
                 Slider(
                     value = state.micGainDb,
-                    onValueChange = { VoxRelayService.setMicGainDb(it) },
+                    onValueChange = { VoxRelayService.setMicGainDb(it, sendControl = false) },
+                    onValueChangeFinished = { VoxRelayService.syncControlState() },
                     valueRange = -12f..18f,
                     enabled = state.micEnabled
                 )
@@ -543,7 +586,7 @@ private fun AudioRoutingCard(state: RelayUiState) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "48 kHz Stereo • Volume ${(state.speakerVolume * 100f).roundToInt()}%",
+                                text = "48 kHz Stereo \u2022 Volume ${(state.speakerVolume * 100f).roundToInt()}%",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -555,15 +598,12 @@ private fun AudioRoutingCard(state: RelayUiState) {
                     )
                 }
 
-                RmsLevelBar(
-                    label = "Downlink Level",
-                    rms = state.downlinkRms,
-                    active = state.speakerEnabled && !state.speakerMuted
-                )
+                DownlinkLevelMeter(active = state.speakerEnabled && !state.speakerMuted)
 
                 Slider(
                     value = state.speakerVolume,
-                    onValueChange = { VoxRelayService.setSpeakerVolume(it) },
+                    onValueChange = { VoxRelayService.setSpeakerVolume(it, sendControl = false) },
+                    onValueChangeFinished = { VoxRelayService.syncControlState() },
                     valueRange = 0f..1.5f,
                     enabled = state.speakerEnabled
                 )
@@ -573,13 +613,35 @@ private fun AudioRoutingCard(state: RelayUiState) {
 }
 
 @Composable
+private fun UplinkLevelMeter(active: Boolean) {
+    val telemetry by VoxRelayService.telemetryState.collectAsStateWithLifecycle()
+    RmsLevelBar(
+        label = "Uplink Level",
+        rms = telemetry.uplinkRms,
+        active = active
+    )
+}
+
+@Composable
+private fun DownlinkLevelMeter(active: Boolean) {
+    val telemetry by VoxRelayService.telemetryState.collectAsStateWithLifecycle()
+    RmsLevelBar(
+        label = "Downlink Level",
+        rms = telemetry.downlinkRms,
+        active = active
+    )
+}
+
+@Composable
 private fun RmsLevelBar(label: String, rms: Float, active: Boolean) {
-    // Boost visual sensitivity slightly so normal speech fills the meter naturally.
-    val target = if (active) (rms * 3.0f).coerceIn(0f, 1f) else 0f
+    // Logarithmic dBFS scale (-60 dBFS floor to 0 dBFS full scale).
+    val isSilent = !active || rms <= 1e-4f
+    val dbfs = if (isSilent) -60f else (20f * log10(rms)).coerceIn(-60f, 0f)
+    val target = if (isSilent) 0f else ((dbfs + 60f) / 60f).coerceIn(0f, 1f)
     val animated by animateFloatAsState(
         targetValue = target,
         animationSpec = tween(durationMillis = 60),
-        label = "rms_bar"
+        label = "rms_dbfs_bar"
     )
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
@@ -592,7 +654,7 @@ private fun RmsLevelBar(label: String, rms: Float, active: Boolean) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "${(target * 100f).roundToInt()}%",
+                text = if (isSilent) "-\u221E dBFS" else "${dbfs.roundToInt()} dBFS",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -608,7 +670,10 @@ private fun RmsLevelBar(label: String, rms: Float, active: Boolean) {
 }
 
 @Composable
-private fun TelemetryCard(state: RelayUiState) {
+private fun TelemetryCard(sessionId: Long) {
+    // Isolated 20 Hz collection so only this card recomposes with live telemetry.
+    val telemetry by VoxRelayService.telemetryState.collectAsStateWithLifecycle()
+
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -626,17 +691,17 @@ private fun TelemetryCard(state: RelayUiState) {
             ) {
                 MetricCell(
                     label = "RTT",
-                    value = "${"%.1f".format(state.rttMs)} ms",
+                    value = "${"%.1f".format(telemetry.rttMs)} ms",
                     modifier = Modifier.weight(1f)
                 )
                 MetricCell(
                     label = "Jitter Buffer",
-                    value = "${state.jitterTargetMs} ms",
+                    value = "${telemetry.jitterTargetMs} ms",
                     modifier = Modifier.weight(1f)
                 )
                 MetricCell(
                     label = "Session",
-                    value = if (state.sessionId != 0L) "#${state.sessionId}" else "--",
+                    value = if (sessionId != 0L) "#$sessionId" else "--",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -647,17 +712,17 @@ private fun TelemetryCard(state: RelayUiState) {
             ) {
                 MetricCell(
                     label = "Uplink Loss",
-                    value = "${"%.2f".format(state.uplinkLossPct)}%",
+                    value = "${"%.2f".format(telemetry.uplinkLossPct)}%",
                     modifier = Modifier.weight(1f)
                 )
                 MetricCell(
                     label = "Downlink Loss",
-                    value = "${"%.2f".format(state.downlinkLossPct)}%",
+                    value = "${"%.2f".format(telemetry.downlinkLossPct)}%",
                     modifier = Modifier.weight(1f)
                 )
                 MetricCell(
                     label = "DL Jitter",
-                    value = "${"%.1f".format(state.downlinkJitterMs)} ms",
+                    value = "${"%.1f".format(telemetry.downlinkJitterMs)} ms",
                     modifier = Modifier.weight(1f)
                 )
             }

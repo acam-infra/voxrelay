@@ -211,3 +211,50 @@ func TestFloatRingBuffer(t *testing.T) {
 		t.Fatalf("expected empty buffer, got %d", rb.Len())
 	}
 }
+
+func TestMultiFormatPCMCodecRoundTrip(t *testing.T) {
+	input := []float32{-1.0, -0.5, -0.125, 0.0, 0.125, 0.5, 0.999}
+	formats := []struct {
+		name string
+		fmt  SampleFormat
+		tol  float64
+	}{
+		{"I16", SampleFormatI16, 1e-3},
+		{"I24", SampleFormatI24, 1e-5},
+		{"I32", SampleFormatI32, 1e-6},
+		{"F32", SampleFormatF32, 1e-6},
+	}
+
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := make([]byte, len(input)*tc.fmt.BytesPerSample())
+			EncodeF32ToSamples(input, raw, tc.fmt)
+
+			decoded := make([]float32, len(input))
+			n := DecodeSamplesToF32Into(raw, len(input), 1, tc.fmt, decoded)
+			if n != len(input) {
+				t.Fatalf("decoded %d samples, want %d", n, len(input))
+			}
+			for i := range input {
+				if math.Abs(float64(decoded[i]-input[i])) > tc.tol {
+					t.Fatalf("sample %d mismatch: got %f, want %f (tol %g)", i, decoded[i], input[i], tc.tol)
+				}
+			}
+		})
+	}
+}
+
+func TestScratchBufferReuseHelpers(t *testing.T) {
+	dst := make([]float32, 0, 16)
+	out := AdaptChannelsF32Into([]float32{0.2, 0.4}, 1, 2, dst)
+	if len(out) != 4 || cap(out) != 16 {
+		t.Fatalf("expected reused buffer len=4 cap=16, got len=%d cap=%d", len(out), cap(out))
+	}
+
+	rs := NewLinearResampler(2, 48000, 48000)
+	rsDst := make([]float32, 0, 16)
+	rsOut := rs.ProcessInto(out, rsDst)
+	if len(rsOut) != 4 || cap(rsOut) != 16 {
+		t.Fatalf("expected reused resampler buffer len=4 cap=16, got len=%d cap=%d", len(rsOut), cap(rsOut))
+	}
+}

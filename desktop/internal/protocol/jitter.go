@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const maxTransitDiffUS = 500_000.0 // +/- 500ms clamp to protect against NTP clock steps.
+
 // JitterConfig configures the adaptive jitter buffer.
 type JitterConfig struct {
 	FrameDuration time.Duration // Duration of one audio frame (default 5ms).
@@ -43,7 +45,7 @@ type JitterStats struct {
 }
 
 // JitterBuffer is an adaptive playout buffer supporting out-of-order reordering,
-// integrated 12+1 XOR FEC recovery, stale packet dropping, and RFC 3550 jitter telemetry.
+// integrated 4+1 XOR FEC recovery, stale packet dropping, and RFC 3550 jitter telemetry.
 type JitterBuffer struct {
 	mu  sync.Mutex
 	cfg JitterConfig
@@ -219,7 +221,13 @@ func (jb *JitterBuffer) updateJitterLocked(packetTSUS uint64, arrivalUS int64) {
 
 	dArrival := float64(arrivalUS - jb.lastArrivalUS)
 	dPacket := float64(int64(packetTSUS) - int64(jb.lastPacketTS))
-	transitDiff := math.Abs(dArrival - dPacket)
+	rawDiff := dArrival - dPacket
+	if rawDiff > maxTransitDiffUS {
+		rawDiff = maxTransitDiffUS
+	} else if rawDiff < -maxTransitDiffUS {
+		rawDiff = -maxTransitDiffUS
+	}
+	transitDiff := math.Abs(rawDiff)
 
 	// RFC 3550 exponential moving average: J = J + (|D| - J) / 16
 	jb.jitterUS += (transitDiff - jb.jitterUS) / 16.0

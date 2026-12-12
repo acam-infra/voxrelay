@@ -20,6 +20,31 @@ const (
 	LoopbackFrameBytes = FrameSamplesPerChannel * LoopbackChannels * 2
 )
 
+// SampleFormat identifies the raw PCM encoding of a WASAPI mix format.
+type SampleFormat int
+
+const (
+	SampleFormatUnknown SampleFormat = iota
+	SampleFormatI16                  // 16-bit signed integer PCM (LE)
+	SampleFormatI24                  // 24-bit signed integer PCM (3-byte packed LE)
+	SampleFormatI32                  // 32-bit signed integer PCM (LE, incl. 24-in-32)
+	SampleFormatF32                  // 32-bit IEEE 754 float PCM (LE)
+)
+
+// BytesPerSample returns the container byte width for a single channel sample.
+func (f SampleFormat) BytesPerSample() int {
+	switch f {
+	case SampleFormatI16:
+		return 2
+	case SampleFormatI24:
+		return 3
+	case SampleFormatI32, SampleFormatF32:
+		return 4
+	default:
+		return 0
+	}
+}
+
 // DeviceInfo describes an active audio render endpoint suitable for loopback capture
 // or virtual microphone playback.
 type DeviceInfo struct {
@@ -34,7 +59,9 @@ type DeviceInfo struct {
 type AudioEngine interface {
 	ListRenderDevices() ([]DeviceInfo, error)
 	StartLoopback(deviceID string, onPCM16 func([]byte)) error
+	StopLoopback()
 	StartVirtualMicOutput(deviceID string) error
+	StopVirtualMicOutput()
 	WriteUplinkPCM(pcm16 []byte, channels int)
 	SetMicGainDB(db float64)
 	SetMicMuted(muted bool)
@@ -62,6 +89,117 @@ func IsVirtualMicName(name string) bool {
 		}
 	}
 	return false
+}
+
+// DecodeSamplesToF32Into decodes raw interleaved PCM bytes in format fmt into normalized
+// float32 samples in dst, returning the number of samples written.
+func DecodeSamplesToF32Into(raw []byte, frames, channels int, format SampleFormat, dst []float32) int {
+	totalSamples := frames * channels
+	if totalSamples <= 0 || len(raw) == 0 || len(dst) == 0 {
+		return 0
+	}
+	if len(dst) < totalSamples {
+		totalSamples = len(dst)
+	}
+	bps := format.BytesPerSample()
+	if bps <= 0 {
+		return 0
+	}
+	if maxSamples := len(raw) / bps; maxSamples < totalSamples {
+		totalSamples = maxSamples
+	}
+
+	switch format {
+	case SampleFormatF32:
+		for i := 0; i < totalSamples; i++ {
+			bits := binary.LittleEndian.Uint32(raw[i*4 : i*4+4])
+			dst[i] = math.Float32frombits(bits)
+		}
+	case SampleFormatI16:
+		for i := 0; i < totalSamples; i++ {
+			s := int16(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
+			dst[i] = float32(s) / 32768.0
+		}
+	case SampleFormatI24:
+		for i := 0; i < totalSamples; i++ {
+			o := i * 3
+			v := int32(raw[o]) | int32(raw[o+1])<<8 | int32(int8(raw[o+2]))<<16
+			dst[i] = float32(v) / 8388608.0
+		}
+	case SampleFormatI32:
+		for i := 0; i < totalSamples; i++ {
+			v := int32(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
+			dst[i] = float32(float64(v) / 2147483648.0)
+		}
+	default:
+		return 0
+	}
+	return totalSamples
+}
+
+// EncodeF32ToSamples encodes normalized float32 samples into raw interleaved PCM bytes
+// in the requested SampleFormat.
+func EncodeF32ToSamples(samples []float32, dst []byte, format SampleFormat) {
+	bps := format.BytesPerSample()
+	if bps <= 0 {
+		clear(dst)
+		return
+	}
+	n := len(samples)
+	if maxN := len(dst) / bps; maxN < n {
+		n = maxN
+	}
+
+	switch format {
+	case SampleFormatF32:
+		for i := 0; i < n; i++ {
+			binary.LittleEndian.PutUint32(dst[i*4:i*4+4], math.Float32bits(samples[i]))
+		}
+	case SampleFormatI16:
+		F32ToPCM16Into(samples[:n], dst)
+	case SampleFormatI24:
+		for i := 0; i < n; i++ {
+			s := samples[i]
+			if s > 1.0 {
+				s = 1.0
+			} else if s < -1.0 {
+				s = -1.0
+			}
+			var v int32
+			if s >= 1.0 {
+				v = 8388607
+			} else if s <= -1.0 {
+				v = -8388608
+			} else {
+				v = int32(math.Round(float64(s) * 8388607.0))
+			}
+			o := i * 3
+			dst[o] = byte(v)
+			dst[o+1] = byte(v >> 8)
+			dst[o+2] = byte(v >> 16)
+		}
+	case SampleFormatI32:
+		for i := 0; i < n; i++ {
+			s := samples[i]
+			if s > 1.0 {
+				s = 1.0
+			} else if s < -1.0 {
+				s = -1.0
+			}
+			var v int32
+			if s >= 1.0 {
+				v = math.MaxInt32
+			} else if s <= -1.0 {
+				v = math.MinInt32
+			} else {
+				v = int32(math.Round(float64(s) * 2147483647.0))
+			}
+			binary.LittleEndian.PutUint32(dst[i*4:i*4+4], uint32(v))
+		}
+	}
+	if written := n * bps; written < len(dst) {
+		clear(dst[written:])
+	}
 }
 
 // PCM16ToF32 converts little-endian signed 16-bit PCM bytes into normalized float32 samples in [-1.0, 1.0].
@@ -152,32 +290,52 @@ func StereoToMonoF32(stereo []float32) []float32 {
 
 // AdaptChannelsF32 converts interleaved float32 samples from srcCh channels to dstCh channels.
 func AdaptChannelsF32(samples []float32, srcCh, dstCh int) []float32 {
+	return AdaptChannelsF32Into(samples, srcCh, dstCh, nil)
+}
+
+// AdaptChannelsF32Into converts interleaved float32 samples from srcCh to dstCh channels,
+// reusing dst's backing array when its capacity is sufficient.
+func AdaptChannelsF32Into(samples []float32, srcCh, dstCh int, dst []float32) []float32 {
 	if len(samples) == 0 || srcCh <= 0 || dstCh <= 0 {
-		return nil
-	}
-	if srcCh == dstCh {
-		out := make([]float32, len(samples))
-		copy(out, samples)
-		return out
-	}
-	if srcCh == 1 && dstCh == 2 {
-		return MonoToStereoF32(samples)
-	}
-	if srcCh == 2 && dstCh == 1 {
-		return StereoToMonoF32(samples)
+		return dst[:0]
 	}
 	frames := len(samples) / srcCh
 	if frames == 0 {
-		return nil
+		return dst[:0]
 	}
-	out := make([]float32, frames*dstCh)
+	need := frames * dstCh
+	if cap(dst) < need {
+		dst = make([]float32, need)
+	} else {
+		dst = dst[:need]
+	}
+
+	if srcCh == dstCh {
+		copy(dst, samples[:need])
+		return dst
+	}
+	if srcCh == 1 && dstCh == 2 {
+		for i := 0; i < frames; i++ {
+			s := samples[i]
+			dst[i*2] = s
+			dst[i*2+1] = s
+		}
+		return dst
+	}
+	if srcCh == 2 && dstCh == 1 {
+		for i := 0; i < frames; i++ {
+			dst[i] = 0.5 * (samples[i*2] + samples[i*2+1])
+		}
+		return dst
+	}
+
 	for f := 0; f < frames; f++ {
 		srcBase := f * srcCh
 		dstBase := f * dstCh
 		if srcCh == 1 {
 			v := samples[srcBase]
 			for c := 0; c < dstCh; c++ {
-				out[dstBase+c] = v
+				dst[dstBase+c] = v
 			}
 			continue
 		}
@@ -186,19 +344,19 @@ func AdaptChannelsF32(samples []float32, srcCh, dstCh int) []float32 {
 			for c := 0; c < srcCh; c++ {
 				sum += samples[srcBase+c]
 			}
-			out[dstBase] = sum / float32(srcCh)
+			dst[dstBase] = sum / float32(srcCh)
 			continue
 		}
 		for c := 0; c < dstCh; c++ {
 			if c < srcCh {
-				out[dstBase+c] = samples[srcBase+c]
+				dst[dstBase+c] = samples[srcBase+c]
 			} else {
-				// Copy front L/R or silence for extra surround channels.
-				out[dstBase+c] = 0
+				// Silence for extra surround channels.
+				dst[dstBase+c] = 0
 			}
 		}
 	}
-	return out
+	return dst
 }
 
 // ResampleLinearF32 performs stateless linear interpolation resampling on interleaved float32 samples.
@@ -276,22 +434,35 @@ func NewLinearResampler(channels, srcRate, dstRate int) *LinearResampler {
 
 // Process resamples an interleaved float32 input chunk and returns the resampled output chunk.
 func (r *LinearResampler) Process(in []float32) []float32 {
+	return r.ProcessInto(in, nil)
+}
+
+// ProcessInto resamples an interleaved float32 input chunk into dst (reusing its backing array
+// when capacity permits) and returns the resampled slice.
+func (r *LinearResampler) ProcessInto(in []float32, dst []float32) []float32 {
 	if len(in) == 0 {
-		return nil
+		return dst[:0]
 	}
 	if r.srcRate == r.dstRate {
-		out := make([]float32, len(in))
-		copy(out, in)
-		return out
+		if cap(dst) < len(in) {
+			dst = make([]float32, len(in))
+		} else {
+			dst = dst[:len(in)]
+		}
+		copy(dst, in)
+		return dst
 	}
 	srcFrames := len(in) / r.channels
 	if srcFrames == 0 {
-		return nil
+		return dst[:0]
 	}
 
-	// Build a virtual sequence where index -1 is r.prev (if available) and 0..srcFrames-1 is in.
-	estOut := int(math.Ceil(float64(srcFrames)/r.ratio)) + 2
-	out := make([]float32, 0, estOut*r.channels)
+	estOut := (int(math.Ceil(float64(srcFrames)/r.ratio)) + 2) * r.channels
+	if cap(dst) < estOut {
+		dst = make([]float32, 0, estOut)
+	} else {
+		dst = dst[:0]
+	}
 
 	pos := r.phase
 	for pos < float64(srcFrames) {
@@ -314,7 +485,7 @@ func (r *LinearResampler) Process(in []float32) []float32 {
 				s0 = in[idx0*r.channels+c]
 			}
 			s1 := in[idx1*r.channels+c]
-			out = append(out, s0+(s1-s0)*frac)
+			dst = append(dst, s0+(s1-s0)*frac)
 		}
 		pos += r.ratio
 	}
@@ -323,7 +494,7 @@ func (r *LinearResampler) Process(in []float32) []float32 {
 	copy(r.prev, in[(srcFrames-1)*r.channels:srcFrames*r.channels])
 	r.hasPrev = true
 	r.phase = pos - float64(srcFrames)
-	return out
+	return dst
 }
 
 // DBToLinear converts a gain in decibels to a linear amplitude multiplier.

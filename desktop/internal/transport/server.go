@@ -22,18 +22,25 @@ var (
 	ErrUDPPeerNotReady = errors.New("transport: client UDP address not yet learned")
 )
 
+const (
+	defaultPongTimeout     = 4 * time.Second
+	defaultPlayoutIdleTime = 500 * time.Millisecond
+	maxTCPTransitDiffUS    = 500_000.0
+)
+
 // ServerConfig configures the full-duplex TCP+UDP VoxRelay transport server.
 type ServerConfig struct {
-	TCPAddr         string
-	UDPAddr         string
-	ServerName      string
-	SampleRate      int
-	MicChannels     int
-	SpeakerChannels int
-	FrameMS         int
-	EnableFEC       bool
-	PingInterval    time.Duration
-	StatsInterval   time.Duration
+	TCPAddr          string
+	UDPAddr          string
+	ServerName       string
+	SampleRate       int
+	MicChannels      int
+	SpeakerChannels  int
+	FrameMS          int
+	EnableFEC        bool
+	PingInterval     time.Duration
+	PongTimeout      time.Duration
+	StatsInterval    time.Duration
 	HandshakeTimeout time.Duration
 }
 
@@ -44,16 +51,17 @@ func DefaultServerConfig() ServerConfig {
 		host = "VoxRelay-Desktop"
 	}
 	return ServerConfig{
-		TCPAddr:         fmt.Sprintf(":%d", protocol.DefaultTCPPort),
-		UDPAddr:         fmt.Sprintf(":%d", protocol.DefaultUDPPort),
-		ServerName:      host,
-		SampleRate:      protocol.DefaultSampleRate,
-		MicChannels:     protocol.DefaultMicChannels,
-		SpeakerChannels: protocol.DefaultSpeakerChannels,
-		FrameMS:         protocol.DefaultFrameMS,
-		EnableFEC:       true,
-		PingInterval:    500 * time.Millisecond,
-		StatsInterval:   1 * time.Second,
+		TCPAddr:          fmt.Sprintf(":%d", protocol.DefaultTCPPort),
+		UDPAddr:          fmt.Sprintf(":%d", protocol.DefaultUDPPort),
+		ServerName:       host,
+		SampleRate:       protocol.DefaultSampleRate,
+		MicChannels:      protocol.DefaultMicChannels,
+		SpeakerChannels:  protocol.DefaultSpeakerChannels,
+		FrameMS:          protocol.DefaultFrameMS,
+		EnableFEC:        true,
+		PingInterval:     500 * time.Millisecond,
+		PongTimeout:      defaultPongTimeout,
+		StatsInterval:    1 * time.Second,
 		HandshakeTimeout: 5 * time.Second,
 	}
 }
@@ -125,6 +133,9 @@ func NewServer(cfg ServerConfig, cb ServerCallbacks) *Server {
 	}
 	if cfg.PingInterval <= 0 {
 		cfg.PingInterval = def.PingInterval
+	}
+	if cfg.PongTimeout <= 0 {
+		cfg.PongTimeout = def.PongTimeout
 	}
 	if cfg.StatsInterval <= 0 {
 		cfg.StatsInterval = def.StatsInterval
@@ -270,7 +281,7 @@ func (s *Server) SendControl(ctrl *protocol.ControlPayload) error {
 	return sess.sendControl(ctrl)
 }
 
-// SendDownlinkPCM wraps raw PCM16LE bytes into a downlink AudioPacket (plus 12+1 XOR FEC when enabled)
+// SendDownlinkPCM wraps raw PCM16LE bytes into a downlink AudioPacket (plus 4+1 XOR FEC when enabled in UDP mode)
 // and transmits it over UDP or TCP depending on the negotiated session transport mode.
 func (s *Server) SendDownlinkPCM(pcm []byte, channels uint8, timestampUS uint64) error {
 	s.mu.RLock()
@@ -447,7 +458,8 @@ type clientSession struct {
 	info   SessionInfo
 	peer   *net.UDPAddr
 
-	ctrlSeq atomic.Uint64
+	ctrlSeq    atomic.Uint64
+	lastPongNS atomic.Int64
 
 	// Downlink sending state.
 	dlMu     sync.Mutex
@@ -456,9 +468,10 @@ type clientSession struct {
 	dlUDPBuf []byte
 	dlRMS    float64
 
-	// Uplink FEC & telemetry state.
+	// Uplink jitter buffer (UDP mode) and telemetry state.
+	ulJB            *protocol.JitterBuffer
+	ulWakeCh        chan struct{}
 	ulMu            sync.Mutex
-	ulFEC           *protocol.FECDecoder
 	ulInitialized   bool
 	ulBaseSeq       uint32
 	ulHighestSeq    uint32
@@ -488,13 +501,30 @@ func newClientSession(
 	ack protocol.HelloAckPayload,
 ) *clientSession {
 	ctx, cancel := context.WithCancel(parent)
+
+	// Disable FEC in TCP mode because TCP already provides reliable, in-order delivery.
+	enableFEC := server.cfg.EnableFEC && ack.Transport != protocol.TransportTCP
+
 	var dlFEC *protocol.FECEncoder
-	var ulFEC *protocol.FECDecoder
-	if server.cfg.EnableFEC {
+	if enableFEC {
 		dlFEC = protocol.NewFECEncoder(protocol.DefaultFECGroupSize)
-		ulFEC = protocol.NewFECDecoder()
 	}
-	return &clientSession{
+
+	var ulJB *protocol.JitterBuffer
+	var ulWakeCh chan struct{}
+	if ack.Transport != protocol.TransportTCP {
+		frameDur := time.Duration(ack.FrameMS) * time.Millisecond
+		if frameDur <= 0 {
+			frameDur = time.Duration(protocol.DefaultFrameMS) * time.Millisecond
+		}
+		jbCfg := protocol.DefaultJitterConfig()
+		jbCfg.FrameDuration = frameDur
+		jbCfg.EnableFEC = enableFEC
+		ulJB = protocol.NewJitterBuffer(jbCfg)
+		ulWakeCh = make(chan struct{}, 1)
+	}
+
+	cs := &clientSession{
 		server: server,
 		id:     id,
 		conn:   conn,
@@ -517,8 +547,11 @@ func newClientSession(
 		},
 		dlFEC:    dlFEC,
 		dlUDPBuf: make([]byte, protocol.AudioHeaderSize+protocol.MaxAudioPayload),
-		ulFEC:    ulFEC,
+		ulJB:     ulJB,
+		ulWakeCh: ulWakeCh,
 	}
+	cs.lastPongNS.Store(time.Now().UnixNano())
+	return cs
 }
 
 func (cs *clientSession) nextCtrlSeq() uint64 {
@@ -572,6 +605,13 @@ func (cs *clientSession) run() error {
 		defer loopWG.Done()
 		cs.statsLoop()
 	}()
+	if cs.ulJB != nil {
+		loopWG.Add(1)
+		go func() {
+			defer loopWG.Done()
+			cs.ulPlayoutLoop()
+		}()
+	}
 
 	readErr := cs.readTCPLoop()
 	cs.close()
@@ -630,6 +670,7 @@ func (cs *clientSession) handleControlFrame(env *protocol.ControlEnvelope) {
 		}
 
 	case protocol.MsgTypePong:
+		cs.lastPongNS.Store(time.Now().UnixNano())
 		var pp protocol.PingPongPayload
 		if err := env.UnmarshalPayload(&pp); err != nil || pp.ClientTsUS <= 0 {
 			return
@@ -662,53 +703,108 @@ func (cs *clientSession) handleControlFrame(env *protocol.ControlEnvelope) {
 }
 
 func (cs *clientSession) handleUplinkPacket(pkt *protocol.AudioPacket) {
-	nowUS := time.Now().UnixMicro()
+	if cs.ulJB != nil {
+		if !pkt.IsFEC() && !pkt.IsOpus() {
+			rms := pcm16RMS(pkt.Payload)
+			cs.ulMu.Lock()
+			cs.ulRMS = rms
+			cs.ulMu.Unlock()
+		}
+		cs.ulJB.Push(pkt)
+		select {
+		case cs.ulWakeCh <- struct{}{}:
+		default:
+		}
+		return
+	}
 
-	var toDeliver []*protocol.AudioPacket
-	cs.ulMu.Lock()
+	// TCP mode: reliable, in-order delivery with FEC disabled.
 	if pkt.IsFEC() {
-		if cs.ulFEC != nil {
-			recovered, err := cs.ulFEC.AddFEC(pkt)
-			if err == nil {
-				toDeliver = append(toDeliver, recovered...)
-			}
-		}
-	} else {
-		cs.ulReceived++
-		if !cs.ulInitialized {
-			cs.ulInitialized = true
-			cs.ulBaseSeq = pkt.Seq
-			cs.ulHighestSeq = pkt.Seq
-		} else if int32(pkt.Seq-cs.ulHighestSeq) > 0 {
-			cs.ulHighestSeq = pkt.Seq
-		}
-		if !cs.ulHasTiming {
-			cs.ulHasTiming = true
-			cs.ulLastArrivalUS = nowUS
-			cs.ulLastPacketTS = pkt.TimestampUS
-		} else {
-			dArr := float64(nowUS - cs.ulLastArrivalUS)
-			dTS := float64(int64(pkt.TimestampUS) - int64(cs.ulLastPacketTS))
-			cs.ulJitterUS += (math.Abs(dArr-dTS) - cs.ulJitterUS) / 16.0
-			cs.ulLastArrivalUS = nowUS
-			cs.ulLastPacketTS = pkt.TimestampUS
-		}
-		if !pkt.IsOpus() {
-			cs.ulRMS = pcm16RMS(pkt.Payload)
-		}
-		toDeliver = append(toDeliver, pkt)
+		return
+	}
 
-		if cs.ulFEC != nil {
-			recovered := cs.ulFEC.AddData(pkt)
-			toDeliver = append(toDeliver, recovered...)
+	nowUS := time.Now().UnixMicro()
+	cs.ulMu.Lock()
+	cs.ulReceived++
+	if !cs.ulInitialized {
+		cs.ulInitialized = true
+		cs.ulBaseSeq = pkt.Seq
+		cs.ulHighestSeq = pkt.Seq
+	} else if int32(pkt.Seq-cs.ulHighestSeq) > 0 {
+		cs.ulHighestSeq = pkt.Seq
+	}
+	if !cs.ulHasTiming {
+		cs.ulHasTiming = true
+		cs.ulLastArrivalUS = nowUS
+		cs.ulLastPacketTS = pkt.TimestampUS
+	} else {
+		dArr := float64(nowUS - cs.ulLastArrivalUS)
+		dTS := float64(int64(pkt.TimestampUS) - int64(cs.ulLastPacketTS))
+		rawDiff := dArr - dTS
+		if rawDiff > maxTCPTransitDiffUS {
+			rawDiff = maxTCPTransitDiffUS
+		} else if rawDiff < -maxTCPTransitDiffUS {
+			rawDiff = -maxTCPTransitDiffUS
 		}
+		cs.ulJitterUS += (math.Abs(rawDiff) - cs.ulJitterUS) / 16.0
+		cs.ulLastArrivalUS = nowUS
+		cs.ulLastPacketTS = pkt.TimestampUS
+	}
+	if !pkt.IsOpus() {
+		cs.ulRMS = pcm16RMS(pkt.Payload)
 	}
 	cs.ulMu.Unlock()
 
 	if cs.server.cb.OnUplinkAudio != nil {
-		sessSnap := cs.snapshot()
-		for _, p := range toDeliver {
-			cs.server.cb.OnUplinkAudio(sessSnap, p)
+		cs.server.cb.OnUplinkAudio(cs.snapshot(), pkt)
+	}
+}
+
+// ulPlayoutLoop drives the uplink JitterBuffer at the negotiated frame cadence (default 5ms)
+// only while uplink audio is actively flowing, parking with zero timer wakeups when silent/mic-off.
+func (cs *clientSession) ulPlayoutLoop() {
+	frameDur := time.Duration(cs.info.FrameMS) * time.Millisecond
+	if frameDur <= 0 {
+		frameDur = time.Duration(protocol.DefaultFrameMS) * time.Millisecond
+	}
+	idleThreshold := int(defaultPlayoutIdleTime / frameDur)
+	if idleThreshold < 10 {
+		idleThreshold = 10
+	}
+
+	for {
+		// Park with zero CPU wakeups until uplink packets arrive.
+		select {
+		case <-cs.ctx.Done():
+			return
+		case <-cs.ulWakeCh:
+		}
+
+		ticker := time.NewTicker(frameDur)
+		emptyTicks := 0
+		active := true
+		for active {
+			select {
+			case <-cs.ctx.Done():
+				ticker.Stop()
+				return
+			case <-cs.ulWakeCh:
+				emptyTicks = 0
+			case <-ticker.C:
+				pkt, ok := cs.ulJB.Pop()
+				if ok && pkt != nil {
+					emptyTicks = 0
+					if cs.server.cb.OnUplinkAudio != nil {
+						cs.server.cb.OnUplinkAudio(cs.snapshot(), pkt)
+					}
+				} else {
+					emptyTicks++
+					if emptyTicks >= idleThreshold {
+						ticker.Stop()
+						active = false
+					}
+				}
+			}
 		}
 	}
 }
@@ -778,11 +874,20 @@ func (cs *clientSession) transmitAudioLocked(pkt *protocol.AudioPacket) error {
 func (cs *clientSession) pingLoop() {
 	ticker := time.NewTicker(cs.server.cfg.PingInterval)
 	defer ticker.Stop()
+	pongTimeout := cs.server.cfg.PongTimeout
+	if pongTimeout <= 0 {
+		pongTimeout = defaultPongTimeout
+	}
 	for {
 		select {
 		case <-cs.ctx.Done():
 			return
 		case now := <-ticker.C:
+			lastPong := time.Unix(0, cs.lastPongNS.Load())
+			if now.Sub(lastPong) > pongTimeout {
+				cs.close()
+				return
+			}
 			ts := now.UnixMicro()
 			env, err := protocol.NewControlEnvelope(protocol.MsgTypePing, cs.nextCtrlSeq(), ts, protocol.PingPongPayload{
 				ClientTsUS: ts,
@@ -790,6 +895,7 @@ func (cs *clientSession) pingLoop() {
 			})
 			if err == nil {
 				if err := cs.sw.WriteControl(env); err != nil {
+					cs.close()
 					return
 				}
 			}
@@ -809,6 +915,7 @@ func (cs *clientSession) statsLoop() {
 			env, err := protocol.NewControlEnvelope(protocol.MsgTypeStats, cs.nextCtrlSeq(), now.UnixMicro(), stats)
 			if err == nil {
 				if err := cs.sw.WriteControl(env); err != nil {
+					cs.close()
 					return
 				}
 			}
@@ -820,24 +927,29 @@ func (cs *clientSession) statsLoop() {
 }
 
 func (cs *clientSession) computeStats() protocol.StatsPayload {
-	cs.ulMu.Lock()
 	var ulLossPct float64
-	if cs.ulInitialized {
-		expected := int64(int32(cs.ulHighestSeq-cs.ulBaseSeq)) + 1
-		var fecRec uint64
-		if cs.ulFEC != nil {
-			fecRec = cs.ulFEC.RecoveredCount()
-		}
-		if expected > 0 {
-			delivered := cs.ulReceived + fecRec
-			if uint64(expected) > delivered {
-				ulLossPct = (float64(uint64(expected)-delivered) / float64(expected)) * 100.0
+	var ulJitterMS float64
+	var ulRMS float64
+
+	if cs.ulJB != nil {
+		jbStats := cs.ulJB.Stats()
+		ulLossPct = jbStats.LossPct
+		ulJitterMS = jbStats.JitterMS
+		cs.ulMu.Lock()
+		ulRMS = cs.ulRMS
+		cs.ulMu.Unlock()
+	} else {
+		cs.ulMu.Lock()
+		if cs.ulInitialized {
+			expected := int64(int32(cs.ulHighestSeq-cs.ulBaseSeq)) + 1
+			if expected > 0 && uint64(expected) > cs.ulReceived {
+				ulLossPct = (float64(uint64(expected)-cs.ulReceived) / float64(expected)) * 100.0
 			}
 		}
+		ulJitterMS = cs.ulJitterUS / 1000.0
+		ulRMS = cs.ulRMS
+		cs.ulMu.Unlock()
 	}
-	ulJitterMS := cs.ulJitterUS / 1000.0
-	ulRMS := cs.ulRMS
-	cs.ulMu.Unlock()
 
 	cs.dlMu.Lock()
 	dlRMS := cs.dlRMS

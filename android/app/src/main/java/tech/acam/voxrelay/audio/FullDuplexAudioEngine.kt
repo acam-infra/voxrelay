@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -12,10 +13,13 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sqrt
@@ -23,11 +27,12 @@ import kotlin.math.tanh
 
 /**
  * Full-duplex low-latency PCM16LE audio engine:
- * - Capture: 48 kHz mono, 5 ms (240 samples / 480 bytes), VOICE_COMMUNICATION + hardware AEC
- *   when using device speakerphone, automatically bypassing to raw MIC when a wired or Bluetooth
- *   headset is connected.
+ * - Capture: 48 kHz mono, 5 ms (240 samples / 480 bytes), VOICE_COMMUNICATION + hardware AEC +
+ *   MODE_IN_COMMUNICATION speakerphone routing when using device speakerphone, automatically
+ *   bypassing to raw MIC when a wired, USB, BLE, or SCO headset is connected.
  * - Playback: 48 kHz stereo, 5 ms (240 frames / 960 bytes), AudioTrack PERFORMANCE_MODE_LOW_LATENCY.
- * - Software mic gain (dB) with soft-knee peak limiter, speaker volume scaling, and live RMS meters.
+ * - Pre-allocated scratch/ring buffers in capture & playback loops for zero per-frame GC churn.
+ * - AudioFocusRequest lifecycle management, soft-knee tanh peak limiters, and ERROR_DEAD_OBJECT recovery.
  */
 class FullDuplexAudioEngine(
     context: Context,
@@ -60,16 +65,39 @@ class FullDuplexAudioEngine(
     @Volatile var aecActive: Boolean = false
         private set
 
+    @Volatile private var focusGainScale: Float = 1.0f
+    @Volatile private var communicationModeActive: Boolean = false
+
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
 
     private var audioRecord: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
     private var audioTrack: AudioTrack? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private var callbackThread: HandlerThread? = null
+    private var callbackHandler: Handler? = null
 
     private val onUplinkFrameRef = AtomicReference<((ByteArray, Float) -> Unit)?>(null)
     private val onHeadsetChangedRef = AtomicReference<((Boolean) -> Unit)?>(null)
+    private val onAudioErrorRef = AtomicReference<(() -> Unit)?>(null)
     private val deviceCallbackRegistered = AtomicBoolean(false)
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                focusGainScale = 1.0f
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusGainScale = 0.25f
+            }
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                focusGainScale = 0f
+            }
+        }
+    }
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -85,10 +113,28 @@ class FullDuplexAudioEngine(
         headsetConnected = isExternalHeadsetConnected()
     }
 
+    fun setOnAudioErrorListener(listener: (() -> Unit)?) {
+        onAudioErrorRef.set(listener)
+    }
+
+    private fun ensureCallbackHandler(): Handler {
+        val existing = callbackHandler
+        if (existing != null) return existing
+        val thread = HandlerThread("VoxRelay-AudioCallback").apply {
+            isDaemon = true
+            start()
+        }
+        val handler = Handler(thread.looper)
+        callbackThread = thread
+        callbackHandler = handler
+        return handler
+    }
+
     fun registerDeviceMonitor(onChanged: ((Boolean) -> Unit)? = null) {
         onHeadsetChangedRef.set(onChanged)
         if (deviceCallbackRegistered.compareAndSet(false, true)) {
-            audioManager.registerAudioDeviceCallback(audioDeviceCallback, null)
+            val handler = ensureCallbackHandler()
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, handler)
             refreshHeadsetState()
         }
     }
@@ -101,6 +147,12 @@ class FullDuplexAudioEngine(
             } catch (_: Exception) {
             }
         }
+        try {
+            callbackThread?.quitSafely()
+        } catch (_: Exception) {
+        }
+        callbackThread = null
+        callbackHandler = null
     }
 
     private fun refreshHeadsetState() {
@@ -112,6 +164,11 @@ class FullDuplexAudioEngine(
         }
     }
 
+    /**
+     * Returns true ONLY when an AEC-safe headset (wired, USB, SCO, or BLE headset) is attached.
+     * Output-only Bluetooth A2DP (e.g. Bluetooth speakers) is intentionally NOT treated as
+     * an AEC-safe headset bypass.
+     */
     fun isExternalHeadsetConnected(): Boolean {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         for (device in outputs) {
@@ -119,7 +176,6 @@ class FullDuplexAudioEngine(
             if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                 type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                 type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
             ) {
                 return true
@@ -131,6 +187,109 @@ class FullDuplexAudioEngine(
             }
         }
         return false
+    }
+
+    /**
+     * Configures AudioManager communication mode, speakerphone routing, and AudioFocus
+     * for the active audio paths. Must be called off the Main Thread before starting streams.
+     */
+    fun prepareAudioSession(micActive: Boolean, speakerActive: Boolean) {
+        val useHeadset = isExternalHeadsetConnected()
+        headsetConnected = useHeadset
+        val fullDuplexSpeakerphone = micActive && speakerActive && !useHeadset
+
+        requestAudioFocus(useVoiceComm = fullDuplexSpeakerphone)
+        configureAudioRouting(fullDuplexSpeakerphone = fullDuplexSpeakerphone)
+    }
+
+    private fun configureAudioRouting(fullDuplexSpeakerphone: Boolean) {
+        try {
+            if (fullDuplexSpeakerphone) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                communicationModeActive = true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = audioManager.availableCommunicationDevices
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (speaker != null) {
+                        val routed = audioManager.setCommunicationDevice(speaker)
+                        if (!routed) {
+                            Log.w(TAG, "setCommunicationDevice(TYPE_BUILTIN_SPEAKER) returned false")
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = true
+                }
+            } else {
+                resetAudioRouting()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to configure audio routing: ${e.message}")
+        }
+    }
+
+    private fun resetAudioRouting() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to clear speakerphone/communication device: ${e.message}")
+        }
+        if (communicationModeActive || audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            try {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to restore MODE_NORMAL: ${e.message}")
+            }
+            communicationModeActive = false
+        }
+    }
+
+    private fun requestAudioFocus(useVoiceComm: Boolean) {
+        abandonAudioFocus()
+        val attrs = AudioAttributes.Builder()
+            .setUsage(
+                if (useVoiceComm) AudioAttributes.USAGE_VOICE_COMMUNICATION
+                else AudioAttributes.USAGE_MEDIA
+            )
+            .setContentType(
+                if (useVoiceComm) AudioAttributes.CONTENT_TYPE_SPEECH
+                else AudioAttributes.CONTENT_TYPE_MUSIC
+            )
+            .build()
+
+        val handler = ensureCallbackHandler()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setAcceptsDelayedFocusGain(false)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(audioFocusListener, handler)
+            .build()
+
+        audioFocusRequest = request
+        val result = try {
+            audioManager.requestAudioFocus(request)
+        } catch (e: Exception) {
+            Log.w(TAG, "requestAudioFocus failed: ${e.message}")
+            AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        }
+        focusGainScale = if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) 1.0f else 1.0f
+    }
+
+    private fun abandonAudioFocus() {
+        val req = audioFocusRequest
+        audioFocusRequest = null
+        if (req != null) {
+            try {
+                audioManager.abandonAudioFocusRequest(req)
+            } catch (_: Exception) {
+            }
+        }
+        focusGainScale = 1.0f
     }
 
     @SuppressLint("MissingPermission")
@@ -210,15 +369,36 @@ class FullDuplexAudioEngine(
         captureThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val shortBuf = ShortArray(micSamplesPerFrame)
+            // Pre-allocated ring of 32 frame buffers (queue capacity is 12) to avoid per-frame GC.
+            val frameRing = Array(CAPTURE_RING_SIZE) { ByteArray(micBytesPerFrame) }
+            var ringIndex = 0
+
             while (captureRunning.get()) {
                 val read = record.read(shortBuf, 0, shortBuf.size, AudioRecord.READ_BLOCKING)
                 if (read <= 0) {
+                    if (read == AudioRecord.ERROR_DEAD_OBJECT) {
+                        Log.e(TAG, "AudioRecord ERROR_DEAD_OBJECT; stopping capture for recovery")
+                        captureRunning.set(false)
+                        onAudioErrorRef.get()?.invoke()
+                        break
+                    }
                     if (read < 0) {
                         Log.w(TAG, "AudioRecord.read error: $read")
+                        try {
+                            Thread.sleep(10L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
                     }
                     continue
                 }
-                val outBytes = ByteArray(read * 2)
+                val outBytes = if (read == micSamplesPerFrame) {
+                    val slot = frameRing[ringIndex]
+                    ringIndex = (ringIndex + 1) and (CAPTURE_RING_SIZE - 1)
+                    slot
+                } else {
+                    ByteArray(read * 2)
+                }
                 val rms = processMicFrame(
                     samples = shortBuf,
                     count = read,
@@ -325,19 +505,37 @@ class FullDuplexAudioEngine(
 
         playbackThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            // Reusable scratch buffer eliminates per-frame ByteArray allocation (200 fps).
+            var scaledScratch = ByteArray(speakerBytesPerFrame)
             while (playbackRunning.get()) {
                 val rawFrame = provideDownlinkFrame()
-                val scaledFrame = ByteArray(rawFrame.size)
+                val frameLen = rawFrame.size
+                if (scaledScratch.size < frameLen) {
+                    scaledScratch = ByteArray(frameLen)
+                }
+                val effectiveVolume = speakerVolume * focusGainScale
                 val rms = processSpeakerFrame(
                     inPcm16Le = rawFrame,
-                    muted = speakerMuted,
-                    volume = speakerVolume,
-                    outPcm16Le = scaledFrame
+                    muted = speakerMuted || focusGainScale <= 0.0001f,
+                    volume = effectiveVolume,
+                    outPcm16Le = scaledScratch,
+                    byteCount = frameLen
                 )
                 downlinkRms = rms
-                val written = track.write(scaledFrame, 0, scaledFrame.size, AudioTrack.WRITE_BLOCKING)
+                val written = track.write(scaledScratch, 0, frameLen, AudioTrack.WRITE_BLOCKING)
                 if (written < 0) {
+                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                        Log.e(TAG, "AudioTrack ERROR_DEAD_OBJECT; stopping playback for recovery")
+                        playbackRunning.set(false)
+                        onAudioErrorRef.get()?.invoke()
+                        break
+                    }
                     Log.w(TAG, "AudioTrack.write error: $written")
+                    try {
+                        Thread.sleep(10L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             }
         }, "VoxRelay-AudioPlayback").apply {
@@ -372,15 +570,19 @@ class FullDuplexAudioEngine(
     fun stopAll() {
         stopCapture()
         stopPlayback()
+        resetAudioRouting()
+        abandonAudioFocus()
     }
 
     fun release() {
+        onAudioErrorRef.set(null)
         stopAll()
         unregisterDeviceMonitor()
     }
 
     companion object {
         private const val TAG = "FullDuplexAudioEngine"
+        private const val CAPTURE_RING_SIZE = 32
 
         /**
          * Applies software dB gain + soft-knee peak limiter and packs PCM16LE bytes.
@@ -394,7 +596,7 @@ class FullDuplexAudioEngine(
             outPcm16Le: ByteArray
         ): Float {
             if (muted || count <= 0) {
-                outPcm16Le.fill(0)
+                outPcm16Le.fill(0, 0, minOf(count * 2, outPcm16Le.size))
                 return 0f
             }
             val linearGain = 10.0.pow(gainDb.toDouble() / 20.0)
@@ -404,7 +606,7 @@ class FullDuplexAudioEngine(
                 // Soft-knee peak limiter above 0.88 to prevent harsh digital clipping.
                 val limited = if (normalized > 0.88 || normalized < -0.88) {
                     val sign = if (normalized >= 0.0) 1.0 else -1.0
-                    val excess = (kotlin.math.abs(normalized) - 0.88) / 0.12
+                    val excess = (abs(normalized) - 0.88) / 0.12
                     sign * (0.88 + 0.12 * tanh(excess))
                 } else {
                     normalized
@@ -419,30 +621,41 @@ class FullDuplexAudioEngine(
 
         /**
          * Applies software speaker volume scaling/mute to PCM16LE bytes.
+         * Uses soft-knee tanh peak limiting when [volume] > 1.0f to prevent harsh digital clipping.
          * Returns normalized RMS in [0.0, 1.0].
          */
         fun processSpeakerFrame(
             inPcm16Le: ByteArray,
             muted: Boolean,
             volume: Float,
-            outPcm16Le: ByteArray
+            outPcm16Le: ByteArray,
+            byteCount: Int = inPcm16Le.size
         ): Float {
-            val sampleCount = inPcm16Le.size / 2
+            val safeBytes = minOf(byteCount, inPcm16Le.size, outPcm16Le.size)
+            val sampleCount = safeBytes / 2
             if (muted || volume <= 0.0001f || sampleCount <= 0) {
-                outPcm16Le.fill(0)
+                outPcm16Le.fill(0, 0, safeBytes)
                 return 0f
             }
             val clampedVol = volume.coerceIn(0f, 1.5f).toDouble()
+            val applyLimiter = clampedVol > 1.0
             var sumSq = 0.0
             for (i in 0 until sampleCount) {
                 val lo = inPcm16Le[i * 2].toInt() and 0xFF
                 val hi = inPcm16Le[i * 2 + 1].toInt()
                 val sample = (hi shl 8) or lo
-                val scaled = (sample * clampedVol).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                val norm = scaled.toDouble() / 32768.0
-                sumSq += norm * norm
-                outPcm16Le[i * 2] = (scaled and 0xFF).toByte()
-                outPcm16Le[i * 2 + 1] = ((scaled ushr 8) and 0xFF).toByte()
+                val normalized = (sample.toDouble() / 32768.0) * clampedVol
+                val limited = if (applyLimiter && (normalized > 0.88 || normalized < -0.88)) {
+                    val sign = if (normalized >= 0.0) 1.0 else -1.0
+                    val excess = (abs(normalized) - 0.88) / 0.12
+                    sign * (0.88 + 0.12 * tanh(excess))
+                } else {
+                    normalized.coerceIn(-1.0, 1.0)
+                }
+                sumSq += limited * limited
+                val pcm = (limited * 32767.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                outPcm16Le[i * 2] = (pcm and 0xFF).toByte()
+                outPcm16Le[i * 2 + 1] = ((pcm ushr 8) and 0xFF).toByte()
             }
             return sqrt(sumSq / sampleCount.toDouble()).toFloat().coerceIn(0f, 1f)
         }

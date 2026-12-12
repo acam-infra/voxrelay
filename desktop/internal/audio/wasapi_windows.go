@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -20,11 +21,49 @@ import (
 const (
 	// 40 ms stereo @ 48 kHz = 1920 stereo frames = 3840 float32 samples.
 	uplinkRingCapacitySamples = (TargetSampleRate * 40 / 1000) * 2
+
+	waveFormatPCM        = 0x0001
+	waveFormatIEEEFloat  = 0x0003
+	waveFormatExtensible = 0xFFFE
+
+	// Windows COM HRESULTs for fatal WASAPI stream conditions.
+	hresultAudclntNotInitialized    = 0x88890001
+	hresultAudclntDeviceInvalidated = 0x88890004
+	hresultAudclntServiceNotRunning = 0x88890010
+
+	// VT_LPWSTR constant for PROPVARIANT fallback cleanup.
+	vtLPWSTR = 31
+
+	// Exit stream loops after this many consecutive COM errors (~100 ms at 2 ms tick).
+	maxConsecutiveCOMErrors = 50
+)
+
+var (
+	ole32DLL             = syscall.NewLazyDLL("ole32.dll")
+	procPropVariantClear = ole32DLL.NewProc("PropVariantClear")
+
+	ksSubformatPCM = ole.GUID{
+		Data1: 0x00000001,
+		Data2: 0x0000,
+		Data3: 0x0010,
+		Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71},
+	}
+	ksSubformatIEEEFloat = ole.GUID{
+		Data1: 0x00000003,
+		Data2: 0x0000,
+		Data3: 0x0010,
+		Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71},
+	}
 )
 
 // WASAPIEngine implements AudioEngine using pure-Go Windows Core Audio (WASAPI)
 // via github.com/moutend/go-wca and github.com/go-ole/go-ole (zero CGO).
 type WASAPIEngine struct {
+	// lifeMu serializes StartLoopback, StopLoopback, StartVirtualMicOutput,
+	// StopVirtualMicOutput, and Close so concurrent lifecycle calls cannot
+	// race or orphan COM audio threads.
+	lifeMu sync.Mutex
+
 	mu sync.Mutex
 
 	loopbackStop chan struct{}
@@ -69,6 +108,107 @@ func initCOM() (func(), error) {
 		return nil, fmt.Errorf("wasapi: CoInitializeEx failed: %w", err)
 	}
 	return func() { ole.CoUninitialize() }, nil
+}
+
+func isFatalWASAPIError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var oleErr *ole.OleError
+	if !errors.As(err, &oleErr) {
+		return false
+	}
+	switch oleErr.Code() {
+	case hresultAudclntDeviceInvalidated, hresultAudclntServiceNotRunning, hresultAudclntNotInitialized:
+		return true
+	default:
+		return false
+	}
+}
+
+// propVariantClear releases any CoTaskMem-allocated data inside a PROPVARIANT
+// (such as VT_LPWSTR returned by IPropertyStore.GetValue).
+func propVariantClear(pv *wca.PROPVARIANT) {
+	if pv == nil {
+		return
+	}
+	if procPropVariantClear.Find() == nil {
+		r1, _, _ := procPropVariantClear.Call(uintptr(unsafe.Pointer(pv)))
+		if r1 == 0 {
+			return
+		}
+	}
+	if pv.VT == vtLPWSTR && pv.Val != 0 {
+		ole.CoTaskMemFree(uintptr(pv.Val))
+		pv.Val = 0
+		pv.VT = ole.VT_EMPTY
+	}
+}
+
+// detectSampleFormat inspects wfx.WFormatTag, wfx.WBitsPerSample, and (for
+// WAVE_FORMAT_EXTENSIBLE) the packed SubFormat GUID at byte offset 24..40.
+func detectSampleFormat(wfx *wca.WAVEFORMATEX) (SampleFormat, error) {
+	if wfx == nil {
+		return SampleFormatUnknown, errors.New("wasapi: nil WAVEFORMATEX")
+	}
+	bits := int(wfx.WBitsPerSample)
+
+	switch wfx.WFormatTag {
+	case waveFormatIEEEFloat:
+		if bits == 32 {
+			return SampleFormatF32, nil
+		}
+		return SampleFormatUnknown, fmt.Errorf("wasapi: unsupported IEEE float bit depth %d", bits)
+
+	case waveFormatPCM:
+		switch bits {
+		case 16:
+			return SampleFormatI16, nil
+		case 24:
+			return SampleFormatI24, nil
+		case 32:
+			return SampleFormatI32, nil
+		default:
+			return SampleFormatUnknown, fmt.Errorf("wasapi: unsupported PCM bit depth %d", bits)
+		}
+
+	case waveFormatExtensible:
+		if wfx.CbSize < 22 {
+			return SampleFormatUnknown, fmt.Errorf("wasapi: WAVE_FORMAT_EXTENSIBLE cbSize=%d < 22", wfx.CbSize)
+		}
+		// Read raw packed C struct bytes directly to avoid Go's 2-byte alignment
+		// padding at the end of wca.WAVEFORMATEX (18 bytes packed vs 20 bytes in Go).
+		raw := unsafe.Slice((*byte)(unsafe.Pointer(wfx)), 40)
+		var sub ole.GUID
+		sub.Data1 = binary.LittleEndian.Uint32(raw[24:28])
+		sub.Data2 = binary.LittleEndian.Uint16(raw[28:30])
+		sub.Data3 = binary.LittleEndian.Uint16(raw[30:32])
+		copy(sub.Data4[:], raw[32:40])
+
+		switch sub {
+		case ksSubformatIEEEFloat:
+			if bits == 32 {
+				return SampleFormatF32, nil
+			}
+			return SampleFormatUnknown, fmt.Errorf("wasapi: unsupported extensible IEEE float bit depth %d", bits)
+		case ksSubformatPCM:
+			switch bits {
+			case 16:
+				return SampleFormatI16, nil
+			case 24:
+				return SampleFormatI24, nil
+			case 32:
+				return SampleFormatI32, nil
+			default:
+				return SampleFormatUnknown, fmt.Errorf("wasapi: unsupported extensible PCM bit depth %d", bits)
+			}
+		default:
+			return SampleFormatUnknown, fmt.Errorf("wasapi: unsupported extensible subformat %s (%d-bit)", sub.String(), bits)
+		}
+
+	default:
+		return SampleFormatUnknown, fmt.Errorf("wasapi: unsupported wave format tag 0x%04x (%d-bit)", wfx.WFormatTag, bits)
+	}
 }
 
 // ListRenderDevices enumerates all active Windows WASAPI render endpoints.
@@ -165,6 +305,7 @@ func readDeviceFriendlyName(mmd *wca.IMMDevice) string {
 	if err := ps.GetValue(&wca.PKEY_Device_FriendlyName, &pv); err != nil {
 		return ""
 	}
+	defer propVariantClear(&pv)
 	return pv.String()
 }
 
@@ -219,7 +360,10 @@ func findRenderDeviceCOM(mmde *wca.IMMDeviceEnumerator, deviceID string, preferV
 // in WASAPI shared loopback mode, captures audio, resamples to 48 kHz stereo PCM16LE,
 // and emits exact 5 ms (240 frames = 960 bytes) chunks to onPCM16.
 func (e *WASAPIEngine) StartLoopback(deviceID string, onPCM16 func([]byte)) error {
-	e.stopLoopback()
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+
+	e.stopLoopbackLocked()
 
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
@@ -233,13 +377,20 @@ func (e *WASAPIEngine) StartLoopback(deviceID string, onPCM16 func([]byte)) erro
 	go e.runLoopbackLoop(deviceID, onPCM16, stopCh, doneCh, initErrCh)
 
 	if err := <-initErrCh; err != nil {
-		e.stopLoopback()
+		e.stopLoopbackLocked()
 		return err
 	}
 	return nil
 }
 
-func (e *WASAPIEngine) stopLoopback() {
+// StopLoopback stops the active WASAPI loopback capture stream and releases its COM thread.
+func (e *WASAPIEngine) StopLoopback() {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	e.stopLoopbackLocked()
+}
+
+func (e *WASAPIEngine) stopLoopbackLocked() {
 	e.mu.Lock()
 	stopCh := e.loopbackStop
 	doneCh := e.loopbackDone
@@ -264,6 +415,7 @@ func (e *WASAPIEngine) runLoopbackLoop(
 	initErrCh chan<- error,
 ) {
 	defer close(doneCh)
+	defer e.downlinkRMS.Store(math.Float64bits(0))
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -308,6 +460,12 @@ func (e *WASAPIEngine) runLoopbackLoop(
 	}
 	defer ole.CoTaskMemFree(uintptr(unsafe.Pointer(wfx)))
 
+	sampleFmt, err := detectSampleFormat(wfx)
+	if err != nil {
+		initErrCh <- fmt.Errorf("wasapi loopback: %w", err)
+		return
+	}
+
 	var defaultPeriod, minPeriod wca.REFERENCE_TIME
 	_ = ac.GetDevicePeriod(&defaultPeriod, &minPeriod)
 	bufDur := wca.REFERENCE_TIME(200000) // 20 ms in 100 ns units
@@ -342,7 +500,6 @@ func (e *WASAPIEngine) runLoopbackLoop(
 
 	srcChannels := int(wfx.NChannels)
 	srcRate := int(wfx.NSamplesPerSec)
-	bitsPerSample := int(wfx.WBitsPerSample)
 	blockAlign := int(wfx.NBlockAlign)
 	if srcChannels <= 0 {
 		srcChannels = 2
@@ -351,12 +508,16 @@ func (e *WASAPIEngine) runLoopbackLoop(
 		srcRate = TargetSampleRate
 	}
 	if blockAlign <= 0 {
-		blockAlign = srcChannels * (bitsPerSample / 8)
+		blockAlign = srcChannels * sampleFmt.BytesPerSample()
 	}
 
 	resampler := NewLinearResampler(LoopbackChannels, srcRate, TargetSampleRate)
-	accum := make([]float32, 0, FrameSamplesPerChannel*LoopbackChannels*4)
 	const chunkSamples = FrameSamplesPerChannel * LoopbackChannels // 480 samples = 960 bytes
+	accum := make([]float32, 0, chunkSamples*4)
+	f32Scratch := make([]float32, 0, 1024*srcChannels)
+	stereoScratch := make([]float32, 0, 1024*LoopbackChannels)
+	resampledScratch := make([]float32, 0, 1024*LoopbackChannels)
+	pcmScratch := make([]byte, LoopbackFrameBytes)
 
 	initErrCh <- nil
 
@@ -364,6 +525,7 @@ func (e *WASAPIEngine) runLoopbackLoop(
 	defer ticker.Stop()
 
 	idleTicks := 0
+	consecErrs := 0
 	for {
 		select {
 		case <-stopCh:
@@ -372,46 +534,68 @@ func (e *WASAPIEngine) runLoopbackLoop(
 			hadPacket := false
 			for {
 				var nextFrames uint32
-				if err := acc.GetNextPacketSize(&nextFrames); err != nil || nextFrames == 0 {
+				if err := acc.GetNextPacketSize(&nextFrames); err != nil {
+					consecErrs++
+					if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+						return
+					}
 					break
 				}
+				consecErrs = 0
+				if nextFrames == 0 {
+					break
+				}
+
 				var data *byte
 				var availFrames uint32
 				var flags uint32
 				var devPos, qpcPos uint64
 				if err := acc.GetBuffer(&data, &availFrames, &flags, &devPos, &qpcPos); err != nil {
+					consecErrs++
+					if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+						return
+					}
 					break
 				}
+				consecErrs = 0
 				hadPacket = true
 
-				var f32 []float32
-				if availFrames > 0 {
+				nSamples := int(availFrames) * srcChannels
+				if nSamples > 0 {
+					if cap(f32Scratch) < nSamples {
+						f32Scratch = make([]float32, nSamples)
+					} else {
+						f32Scratch = f32Scratch[:nSamples]
+					}
 					if (flags&wca.AUDCLNT_BUFFERFLAGS_SILENT) != 0 || e.spkMuted.Load() || data == nil {
-						f32 = make([]float32, int(availFrames)*srcChannels)
+						clear(f32Scratch)
 					} else {
 						rawBytes := unsafe.Slice(data, int(availFrames)*blockAlign)
-						f32 = decodeWASAPIToF32(rawBytes, int(availFrames), srcChannels, bitsPerSample)
+						decoded := DecodeSamplesToF32Into(rawBytes, int(availFrames), srcChannels, sampleFmt, f32Scratch)
+						f32Scratch = f32Scratch[:decoded]
 					}
+				} else {
+					f32Scratch = f32Scratch[:0]
 				}
 				_ = acc.ReleaseBuffer(availFrames)
 
-				if len(f32) == 0 {
+				if len(f32Scratch) == 0 {
 					continue
 				}
 
-				stereo := AdaptChannelsF32(f32, srcChannels, LoopbackChannels)
-				resampled := resampler.Process(stereo)
-				if len(resampled) == 0 {
+				stereoScratch = AdaptChannelsF32Into(f32Scratch, srcChannels, LoopbackChannels, stereoScratch)
+				resampledScratch = resampler.ProcessInto(stereoScratch, resampledScratch)
+				if len(resampledScratch) == 0 {
 					continue
 				}
 
-				e.downlinkRMS.Store(math.Float64bits(ComputeRMSF32(resampled)))
-				accum = append(accum, resampled...)
+				e.downlinkRMS.Store(math.Float64bits(ComputeRMSF32(resampledScratch)))
+				accum = append(accum, resampledScratch...)
 
 				for len(accum) >= chunkSamples {
-					chunkPCM := F32ToPCM16(accum[:chunkSamples])
+					F32ToPCM16Into(accum[:chunkSamples], pcmScratch)
 					if onPCM16 != nil && !e.spkMuted.Load() {
-						onPCM16(chunkPCM)
+						onPCM16(pcmScratch)
 					}
 					remaining := len(accum) - chunkSamples
 					copy(accum[:remaining], accum[chunkSamples:])
@@ -435,7 +619,10 @@ func (e *WASAPIEngine) runLoopbackLoop(
 // Steam Streaming Microphone or CABLE Input) in WASAPI shared mode and continuously
 // renders uplink PCM fed through WriteUplinkPCM.
 func (e *WASAPIEngine) StartVirtualMicOutput(deviceID string) error {
-	e.stopVirtualMic()
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+
+	e.stopVirtualMicLocked()
 
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
@@ -449,13 +636,20 @@ func (e *WASAPIEngine) StartVirtualMicOutput(deviceID string) error {
 	go e.runVirtualMicLoop(deviceID, stopCh, doneCh, initErrCh)
 
 	if err := <-initErrCh; err != nil {
-		e.stopVirtualMic()
+		e.stopVirtualMicLocked()
 		return err
 	}
 	return nil
 }
 
-func (e *WASAPIEngine) stopVirtualMic() {
+// StopVirtualMicOutput stops the active virtual microphone render stream and releases its COM thread.
+func (e *WASAPIEngine) StopVirtualMicOutput() {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	e.stopVirtualMicLocked()
+}
+
+func (e *WASAPIEngine) stopVirtualMicLocked() {
 	e.mu.Lock()
 	stopCh := e.renderStop
 	doneCh := e.renderDone
@@ -480,6 +674,7 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 	initErrCh chan<- error,
 ) {
 	defer close(doneCh)
+	defer e.uplinkRMS.Store(math.Float64bits(0))
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -524,6 +719,12 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 	}
 	defer ole.CoTaskMemFree(uintptr(unsafe.Pointer(wfx)))
 
+	sampleFmt, err := detectSampleFormat(wfx)
+	if err != nil {
+		initErrCh <- fmt.Errorf("wasapi render: %w", err)
+		return
+	}
+
 	var defaultPeriod, minPeriod wca.REFERENCE_TIME
 	_ = ac.GetDevicePeriod(&defaultPeriod, &minPeriod)
 	bufDur := wca.REFERENCE_TIME(300000) // 30 ms shared buffer
@@ -564,7 +765,6 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 
 	dstChannels := int(wfx.NChannels)
 	dstRate := int(wfx.NSamplesPerSec)
-	bitsPerSample := int(wfx.WBitsPerSample)
 	blockAlign := int(wfx.NBlockAlign)
 	if dstChannels <= 0 {
 		dstChannels = 2
@@ -573,7 +773,7 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 		dstRate = TargetSampleRate
 	}
 	if blockAlign <= 0 {
-		blockAlign = dstChannels * (bitsPerSample / 8)
+		blockAlign = dstChannels * sampleFmt.BytesPerSample()
 	}
 
 	// Keep render queue latency tight (~10 ms target padding).
@@ -588,12 +788,16 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 	resampler := NewLinearResampler(2, TargetSampleRate, dstRate)
 	resampledQueue := make([]float32, 0, dstRate/20*2)
 	ringScratch := make([]float32, FrameSamplesPerChannel*2*2)
+	rsScratch := make([]float32, 0, FrameSamplesPerChannel*2*3)
+	stereoOut := make([]float32, 0, int(targetPadding)*2)
+	adaptedScratch := make([]float32, 0, int(targetPadding)*dstChannels)
 
 	initErrCh <- nil
 
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 
+	consecErrs := 0
 	for {
 		select {
 		case <-stopCh:
@@ -601,9 +805,14 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 		case <-ticker.C:
 			var padding uint32
 			if err := ac.GetCurrentPadding(&padding); err != nil {
+				consecErrs++
+				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+					return
+				}
 				continue
 			}
-			if padding >= targetPadding {
+			consecErrs = 0
+			if padding >= bufFrames || padding >= targetPadding {
 				continue
 			}
 			needFrames := targetPadding - padding
@@ -630,14 +839,20 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 				if dstRate == TargetSampleRate {
 					resampledQueue = append(resampledQueue, ringScratch[:n]...)
 				} else {
-					rs := resampler.Process(ringScratch[:n])
-					resampledQueue = append(resampledQueue, rs...)
+					rsScratch = resampler.ProcessInto(ringScratch[:n], rsScratch)
+					resampledQueue = append(resampledQueue, rsScratch...)
 				}
 			}
 
-			stereoOut := make([]float32, needStereoSamples)
+			if cap(stereoOut) < needStereoSamples {
+				stereoOut = make([]float32, needStereoSamples)
+			} else {
+				stereoOut = stereoOut[:needStereoSamples]
+			}
+
+			take := 0
 			if len(resampledQueue) > 0 {
-				take := needStereoSamples
+				take = needStereoSamples
 				if len(resampledQueue) < take {
 					take = len(resampledQueue)
 				}
@@ -646,22 +861,38 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 				copy(resampledQueue[:rem], resampledQueue[take:])
 				resampledQueue = resampledQueue[:rem]
 			}
+			if take < needStereoSamples {
+				clear(stereoOut[take:])
+			}
 
-			adapted := AdaptChannelsF32(stereoOut, 2, dstChannels)
+			adaptedScratch = AdaptChannelsF32Into(stereoOut, 2, dstChannels, adaptedScratch)
 
 			var data *byte
-			if err := arc.GetBuffer(needFrames, &data); err != nil || data == nil {
+			if err := arc.GetBuffer(needFrames, &data); err != nil {
+				consecErrs++
+				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+					return
+				}
 				continue
 			}
+			if data == nil {
+				continue
+			}
+			consecErrs = 0
 			dstBytes := unsafe.Slice(data, int(needFrames)*blockAlign)
-			encodeF32ToWASAPI(adapted, dstBytes, bitsPerSample)
-			_ = arc.ReleaseBuffer(needFrames, 0)
+			EncodeF32ToSamples(adaptedScratch, dstBytes, sampleFmt)
+			if err := arc.ReleaseBuffer(needFrames, 0); err != nil {
+				consecErrs++
+				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+					return
+				}
+			}
 		}
 	}
 }
 
 // WriteUplinkPCM pushes mobile microphone PCM16LE (48 kHz, mono or stereo) into the
-// virtual microphone ring buffer after applying gain, soft-knee peak limiting, and stereo upmix.
+// virtual microphone ring buffer after optional gain/limiting and stereo upmix.
 func (e *WASAPIEngine) WriteUplinkPCM(pcm16 []byte, channels int) {
 	if len(pcm16) == 0 || e.micMuted.Load() {
 		e.uplinkRMS.Store(math.Float64bits(0))
@@ -673,7 +904,9 @@ func (e *WASAPIEngine) WriteUplinkPCM(pcm16 []byte, channels int) {
 
 	samples := PCM16ToF32(pcm16)
 	gainDB := math.Float64frombits(e.micGainBits.Load())
-	ApplyGainAndLimitF32(samples, gainDB)
+	if math.Abs(gainDB) >= 1e-6 {
+		ApplyGainAndLimitF32(samples, gainDB)
+	}
 	e.uplinkRMS.Store(math.Float64bits(ComputeRMSF32(samples)))
 
 	if channels == 1 {
@@ -710,50 +943,9 @@ func (e *WASAPIEngine) DownlinkRMS() float64 {
 }
 
 func (e *WASAPIEngine) Close() error {
-	e.stopLoopback()
-	e.stopVirtualMic()
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	e.stopLoopbackLocked()
+	e.stopVirtualMicLocked()
 	return nil
-}
-
-func decodeWASAPIToF32(raw []byte, frames, channels, bitsPerSample int) []float32 {
-	totalSamples := frames * channels
-	out := make([]float32, totalSamples)
-	switch bitsPerSample {
-	case 32:
-		if len(raw) < totalSamples*4 {
-			totalSamples = len(raw) / 4
-		}
-		for i := 0; i < totalSamples; i++ {
-			bits := binary.LittleEndian.Uint32(raw[i*4 : i*4+4])
-			out[i] = math.Float32frombits(bits)
-		}
-	case 16:
-		if len(raw) < totalSamples*2 {
-			totalSamples = len(raw) / 2
-		}
-		for i := 0; i < totalSamples; i++ {
-			s := int16(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
-			out[i] = float32(s) / 32768.0
-		}
-	}
-	return out
-}
-
-func encodeF32ToWASAPI(samples []float32, dst []byte, bitsPerSample int) {
-	switch bitsPerSample {
-	case 32:
-		n := len(samples)
-		if maxN := len(dst) / 4; maxN < n {
-			n = maxN
-		}
-		for i := 0; i < n; i++ {
-			binary.LittleEndian.PutUint32(dst[i*4:i*4+4], math.Float32bits(samples[i]))
-		}
-	case 16:
-		F32ToPCM16Into(samples, dst)
-	default:
-		for i := range dst {
-			dst[i] = 0
-		}
-	}
 }

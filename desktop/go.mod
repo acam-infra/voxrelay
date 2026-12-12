@@ -7,3 +7,8 @@ require (
 	github.com/moutend/go-wca v0.3.0
 	github.com/vivaui/viva v0.7.0
 )
+
+require (
+	github.com/ebitengine/purego v0.11.1 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+)

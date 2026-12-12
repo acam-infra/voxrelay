@@ -13,12 +13,13 @@ main:
         - name: go-version
           script: |
             go version
-        - name: go-tidy-and-test
+        - name: go-test-and-vet
           script: |
             set -e
             cd desktop
-            go mod tidy
-            go test -v ./internal/protocol/... ./internal/transport/... ./internal/audio/...
+            go mod verify || go mod tidy
+            go test -race -v ./...
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
         - name: build-windows-binaries
           script: |
             set -e
@@ -76,12 +77,18 @@ $:
         GOPROXY: https://goproxy.cn,direct
         CGO_ENABLED: "0"
       stages:
+        - name: create-cnb-release
+          type: git:release
+          options:
+            title: "VoxRelay ${CNB_BRANCH}"
+            description: "Automated Windows (VivaUI Go 1.26) & Android (Kotlin/Compose) build for ${CNB_BRANCH}."
         - name: test-and-build-windows-release
           script: |
             set -e
             cd desktop
-            go mod tidy
-            go test -v ./internal/protocol/... ./internal/transport/... ./internal/audio/...
+            go mod verify || go mod tidy
+            go test -race -v ./...
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
             mkdir -p ../release-dist
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "../release-dist/voxrelay-${CNB_BRANCH}-windows-amd64.exe" ./cmd/voxrelay
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "../release-dist/voxrelay-cli-${CNB_BRANCH}-windows-amd64.exe" ./cmd/voxrelay-cli

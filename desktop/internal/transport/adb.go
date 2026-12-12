@@ -10,17 +10,22 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
+const adbCleanupTimeout = 3 * time.Second
+
 var (
-	ErrADBNotFound = errors.New("transport: adb executable not found")
-	ErrNoADBDevice = errors.New("transport: no online Android device detected via adb")
+	ErrADBNotFound     = errors.New("transport: adb executable not found")
+	ErrNoADBDevice     = errors.New("transport: no online Android device detected via adb")
+	ErrADBUnauthorized = errors.New("transport: Android device is unauthorized; accept the USB debugging prompt on the phone")
 )
 
 // ADBDevice describes a device reported by `adb devices -l`.
 type ADBDevice struct {
 	Serial  string
 	State   string
+	USB     string
 	Product string
 	Model   string
 	Device  string
@@ -149,24 +154,58 @@ func (h *ADBHelper) RemoveAllReverses(ctx context.Context, serial string) error 
 // SetupTunnel detects an online device (if serial is empty), establishes
 // `adb reverse tcp:<port> tcp:<port>`, and returns the selected device serial
 // along with a cleanup function that tears down the reverse tunnel.
+// Physical USB devices are preferred over emulators, and unauthorized devices
+// are surfaced with a clear error when no online device is available.
 func (h *ADBHelper) SetupTunnel(ctx context.Context, serial string, port int) (string, func() error, error) {
 	if serial == "" {
-		online, err := h.ListOnlineDevices(ctx)
+		all, err := h.ListDevices(ctx)
 		if err != nil {
 			return "", nil, err
 		}
+		var online []ADBDevice
+		var unauthorized []string
+		for _, d := range all {
+			switch d.State {
+			case "device":
+				online = append(online, d)
+			case "unauthorized":
+				unauthorized = append(unauthorized, d.Serial)
+			}
+		}
 		if len(online) == 0 {
+			if len(unauthorized) > 0 {
+				return "", nil, fmt.Errorf("%w (%s)", ErrADBUnauthorized, strings.Join(unauthorized, ", "))
+			}
 			return "", nil, ErrNoADBDevice
 		}
-		serial = online[0].Serial
+		serial = selectPreferredADBDevice(online).Serial
 	}
 	if err := h.SetupReverse(ctx, serial, port, port); err != nil {
 		return "", nil, err
 	}
 	cleanup := func() error {
-		return h.RemoveReverse(context.Background(), serial, port)
+		cleanCtx, cancel := context.WithTimeout(context.Background(), adbCleanupTimeout)
+		defer cancel()
+		return h.RemoveReverse(cleanCtx, serial, port)
 	}
 	return serial, cleanup, nil
+}
+
+func selectPreferredADBDevice(online []ADBDevice) ADBDevice {
+	// 1. Prefer physical USB devices explicitly tagged with usb:.
+	for _, d := range online {
+		if d.USB != "" && !strings.HasPrefix(d.Serial, "emulator-") {
+			return d
+		}
+	}
+	// 2. Otherwise prefer any non-emulator device (e.g., Windows USB without usb: tag or Wi-Fi ADB).
+	for _, d := range online {
+		if !strings.HasPrefix(d.Serial, "emulator-") {
+			return d
+		}
+	}
+	// 3. Fallback to first online device (e.g., emulator).
+	return online[0]
 }
 
 func parseADBDevices(output string) []ADBDevice {
@@ -188,6 +227,8 @@ func parseADBDevices(output string) []ADBDevice {
 		for _, tok := range fields[2:] {
 			if k, v, ok := strings.Cut(tok, ":"); ok {
 				switch k {
+				case "usb":
+					dev.USB = v
 				case "product":
 					dev.Product = v
 				case "model":

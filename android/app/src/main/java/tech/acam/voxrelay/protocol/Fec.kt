@@ -5,15 +5,17 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * 12+1 XOR Forward Error Correction (FEC) codec matching VoxRelay Wire Protocol v1.
+ * 4+1 XOR Forward Error Correction (FEC) codec matching VoxRelay Wire Protocol v1.
+ * A 4-packet group spans 20 ms at 5 ms/frame, fitting inside the 25 ms jitter buffer.
  *
  * FEC Payload layout:
- * - [0]                        groupSize (uint8, default 12)
+ * - [0]                        groupSize (uint8, default 4)
  * - [1 .. 1 + groupSize * 2]   original lengths of each packet in the group (uint16 BE)
  * - [1 + groupSize * 2 ..]     maxLen bytes of XOR parity
  */
 object FecConstants {
-    const val DEFAULT_GROUP_SIZE: Int = 12
+    const val DEFAULT_FEC_GROUP_SIZE: Int = 4
+    const val DEFAULT_GROUP_SIZE: Int = DEFAULT_FEC_GROUP_SIZE
 }
 
 data class FecBlock(
@@ -79,7 +81,7 @@ data class RecoveredPacket(
  * Accumulates [groupSize] consecutive audio packets and emits 1 XOR parity block.
  */
 class FecEncoder(
-    val groupSize: Int = FecConstants.DEFAULT_GROUP_SIZE
+    val groupSize: Int = FecConstants.DEFAULT_FEC_GROUP_SIZE
 ) {
     init {
         require(groupSize in 1..255) { "FEC groupSize must be in 1..255, got $groupSize" }

@@ -88,7 +88,7 @@ type FECEncoder struct {
 	maxLen    int
 }
 
-// NewFECEncoder creates a new XOR FEC encoder with the given group size (defaults to 12).
+// NewFECEncoder creates a new XOR FEC encoder with the given group size (defaults to DefaultFECGroupSize = 4).
 func NewFECEncoder(groupSize int) *FECEncoder {
 	if groupSize <= 0 || groupSize > 255 {
 		groupSize = DefaultFECGroupSize
@@ -283,6 +283,16 @@ func (d *FECDecoder) storeData(pkt *AudioPacket) {
 	}
 }
 
+func (d *FECDecoder) removeGroup(startSeq uint32) {
+	delete(d.groups, startSeq)
+	for i, seq := range d.groupOrder {
+		if seq == startSeq {
+			d.groupOrder = append(d.groupOrder[:i], d.groupOrder[i+1:]...)
+			break
+		}
+	}
+}
+
 func (d *FECDecoder) pruneGroups() {
 	for len(d.groupOrder) > d.maxGroups {
 		oldest := d.groupOrder[0]
@@ -310,7 +320,7 @@ func (d *FECDecoder) tryRecoverAll() []*AudioPacket {
 		}
 
 		if missingCount == 0 {
-			delete(d.groups, startSeq)
+			d.removeGroup(startSeq)
 			continue
 		}
 		if missingCount > 1 {
@@ -332,7 +342,7 @@ func (d *FECDecoder) tryRecoverAll() []*AudioPacket {
 
 		targetLen := int(g.payload.Lengths[missingIdx])
 		if targetLen > len(recBuf) {
-			delete(d.groups, startSeq)
+			d.removeGroup(startSeq)
 			continue
 		}
 		recPayload := make([]byte, targetLen)
@@ -352,7 +362,7 @@ func (d *FECDecoder) tryRecoverAll() []*AudioPacket {
 
 		d.storeData(recPkt)
 		d.recoveredCount++
-		delete(d.groups, startSeq)
+		d.removeGroup(startSeq)
 		recovered = append(recovered, recPkt)
 	}
 	return recovered

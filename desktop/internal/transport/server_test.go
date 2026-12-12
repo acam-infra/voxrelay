@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -141,25 +142,30 @@ func TestServerFullDuplexTCPMode(t *testing.T) {
 		t.Fatalf("timed out waiting for control callback")
 	}
 
-	// Send downlink audio from server to client over TCP.
+	// Send DefaultFECGroupSize downlink frames over TCP: FEC must be disabled in TCP mode!
 	downlinkPayload := bytes.Repeat([]byte{0x22, 0x01}, 480)
-	if err := srv.SendDownlinkPCM(downlinkPayload, 2, uint64(time.Now().UnixMicro())); err != nil {
-		t.Fatalf("SendDownlinkPCM failed: %v", err)
+	for i := 0; i < protocol.DefaultFECGroupSize; i++ {
+		if err := srv.SendDownlinkPCM(downlinkPayload, 2, uint64(5000*(i+1))); err != nil {
+			t.Fatalf("SendDownlinkPCM %d failed: %v", i, err)
+		}
 	}
 
-	// Read frames on client until we observe the downlink audio packet and respond to ping.
-	gotDownlink := false
+	// Read frames on client until we observe all downlink data packets and respond to ping.
+	gotDownlinkCount := 0
 	gotPing := false
 	deadline := time.Now().Add(2 * time.Second)
-	for (!gotDownlink || !gotPing) && time.Now().Before(deadline) {
+	for (gotDownlinkCount < protocol.DefaultFECGroupSize || !gotPing) && time.Now().Before(deadline) {
 		_ = conn.SetReadDeadline(deadline)
 		f, err := sr.ReadFrame()
 		if err != nil {
 			t.Fatalf("client ReadFrame failed: %v", err)
 		}
-		if f.Kind == protocol.FrameKindAudio && f.Audio.IsDownlink() && !f.Audio.IsFEC() {
+		if f.Kind == protocol.FrameKindAudio && f.Audio.IsDownlink() {
+			if f.Audio.IsFEC() {
+				t.Fatalf("unexpected FEC packet in TCP mode")
+			}
 			if bytes.Equal(f.Audio.Payload, downlinkPayload) {
-				gotDownlink = true
+				gotDownlinkCount++
 			}
 		} else if f.Kind == protocol.FrameKindControl && f.Control.Type == protocol.MsgTypePing {
 			gotPing = true
@@ -170,8 +176,8 @@ func TestServerFullDuplexTCPMode(t *testing.T) {
 			_ = sw.WriteControl(pongEnv)
 		}
 	}
-	if !gotDownlink {
-		t.Fatalf("did not receive downlink audio over TCP")
+	if gotDownlinkCount != protocol.DefaultFECGroupSize {
+		t.Fatalf("expected %d downlink audio packets over TCP, got %d", protocol.DefaultFECGroupSize, gotDownlinkCount)
 	}
 	if !gotPing {
 		t.Fatalf("did not receive ping over TCP")
@@ -187,11 +193,11 @@ func TestServerFullDuplexTCPMode(t *testing.T) {
 	}
 }
 
-func TestServerFullDuplexUDPMode(t *testing.T) {
+func TestServerFullDuplexUDPModeWithUplinkJitterBufferAndFEC(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	uplinkCh := make(chan *protocol.AudioPacket, 16)
+	uplinkCh := make(chan *protocol.AudioPacket, 32)
 
 	cfg := DefaultServerConfig()
 	cfg.TCPAddr = "127.0.0.1:0"
@@ -286,31 +292,69 @@ func TestServerFullDuplexUDPMode(t *testing.T) {
 		t.Fatalf("server did not learn client UDP address from punch packet")
 	}
 
-	// 3. Send uplink audio over UDP.
-	uplinkPayload := bytes.Repeat([]byte{0x33, 0x02}, 240)
-	uplinkBytes, _ := (&protocol.AudioPacket{
-		Version:     protocol.ProtocolVersion,
-		Flags:       0,
-		Channels:    1,
-		SessionID:   ack.SessionID,
-		Seq:         1,
-		TimestampUS: uint64(time.Now().UnixMicro()),
-		Payload:     uplinkPayload,
-	}).Encode()
-	if _, err := udpConn.Write(uplinkBytes); err != nil {
-		t.Fatalf("write uplink udp: %v", err)
-	}
-
-	select {
-	case got := <-uplinkCh:
-		if got.Seq != 1 || !bytes.Equal(got.Payload, uplinkPayload) {
-			t.Fatalf("uplink UDP mismatch: seq=%d len=%d", got.Seq, len(got.Payload))
+	// 3. Send 8 uplink audio packets (two 4+1 FEC groups) over UDP:
+	//    - Group 0 (seq 1..4): send out of order (1, 3, 2, 4) + FEC
+	//    - Group 1 (seq 5..8): drop seq 6, send 5, 7, 8 + 4+1 FEC parity
+	//    The desktop uplink JitterBuffer must reorder group 0 and recover seq 6 via FEC,
+	//    delivering all 8 packets in strict sequence order 1..8!
+	ulEnc := protocol.NewFECEncoder(protocol.DefaultFECGroupSize)
+	ulPkts := make([]*protocol.AudioPacket, 8)
+	var ulFEC []*protocol.AudioPacket
+	baseTS := uint64(time.Now().UnixMicro())
+	for i := 0; i < 8; i++ {
+		payload := bytes.Repeat([]byte{byte(0x20 + i), byte(0x01 + i)}, 240)
+		ulPkts[i] = &protocol.AudioPacket{
+			Version:     protocol.ProtocolVersion,
+			Flags:       0,
+			Channels:    1,
+			SessionID:   ack.SessionID,
+			Seq:         uint32(i + 1),
+			TimestampUS: baseTS + uint64(i)*5000,
+			Payload:     payload,
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for uplink UDP audio")
+		if f := ulEnc.AddPacket(ulPkts[i]); f != nil {
+			ulFEC = append(ulFEC, f)
+		}
+	}
+	if len(ulFEC) != 2 {
+		t.Fatalf("expected 2 uplink 4+1 FEC packets, got %d", len(ulFEC))
 	}
 
-	// 4. Send 12 downlink audio frames over UDP -> client should receive 12 data packets + 1 FEC packet!
+	sendUDP := func(p *protocol.AudioPacket) {
+		b, err := p.Encode()
+		if err != nil {
+			t.Fatalf("encode uplink udp: %v", err)
+		}
+		if _, err := udpConn.Write(b); err != nil {
+			t.Fatalf("write uplink udp: %v", err)
+		}
+	}
+
+	// Out-of-order group 0, then group 1 with index 5 (seq 6) dropped + FEC parity.
+	for _, idx := range []int{0, 2, 1, 3} {
+		sendUDP(ulPkts[idx])
+	}
+	sendUDP(ulFEC[0])
+	for _, idx := range []int{4, 6, 7} {
+		sendUDP(ulPkts[idx])
+	}
+	sendUDP(ulFEC[1])
+
+	for wantSeq := uint32(1); wantSeq <= 8; wantSeq++ {
+		select {
+		case got := <-uplinkCh:
+			if got.Seq != wantSeq {
+				t.Fatalf("uplink jitter buffer out-of-order: got seq %d, want %d", got.Seq, wantSeq)
+			}
+			if !bytes.Equal(got.Payload, ulPkts[wantSeq-1].Payload) {
+				t.Fatalf("uplink UDP payload mismatch at seq %d", wantSeq)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for uplink UDP audio seq %d", wantSeq)
+		}
+	}
+
+	// 4. Send 4 downlink audio frames over UDP -> client should receive 4 data packets + 1 FEC packet!
 	dlPayload := bytes.Repeat([]byte{0x44, 0x03}, 480)
 	for i := 0; i < protocol.DefaultFECGroupSize; i++ {
 		if err := srv.SendDownlinkPCM(dlPayload, 2, uint64(5000*(i+1))); err != nil {
@@ -345,17 +389,71 @@ func TestServerFullDuplexUDPMode(t *testing.T) {
 	}
 }
 
+func TestServerPongTimeoutDisconnectsDeadClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	disconnectedCh := make(chan struct{}, 1)
+
+	cfg := DefaultServerConfig()
+	cfg.TCPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.PingInterval = 30 * time.Millisecond
+	cfg.PongTimeout = 120 * time.Millisecond
+	cfg.StatsInterval = 500 * time.Millisecond
+
+	srv := NewServer(cfg, ServerCallbacks{
+		OnDisconnect: func(_ *SessionInfo, _ error) {
+			disconnectedCh <- struct{}{}
+		},
+	})
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Server.Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	conn, err := net.DialTimeout("tcp", srv.TCPAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	defer conn.Close()
+
+	sw := protocol.NewStreamWriter(conn)
+	sr := protocol.NewStreamReader(conn)
+	helloEnv, _ := protocol.NewControlEnvelope(protocol.MsgTypeHello, 1, time.Now().UnixMicro(), protocol.HelloPayload{
+		DeviceName: "VanishedClient",
+		Transport:  protocol.TransportUDP,
+	})
+	if err := sw.WriteControl(helloEnv); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	if _, err := sr.ReadFrame(); err != nil {
+		t.Fatalf("read hello_ack: %v", err)
+	}
+
+	// Client intentionally never sends pong; server must disconnect it promptly.
+	select {
+	case <-disconnectedCh:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected dead client to be disconnected after pong timeout")
+	}
+}
+
 func TestADBHelperParsingAndCommands(t *testing.T) {
 	var recorded [][]string
+	var cleanupHasDeadline bool
 	h := &ADBHelper{
 		adbPath: "/usr/bin/adb",
-		execFn: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		execFn: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			cmd := append([]string{name}, args...)
 			recorded = append(recorded, cmd)
 			if len(args) >= 1 && args[0] == "devices" {
 				return []byte("List of devices attached\n" +
-					"emulator-5554          offline\n" +
+					"emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64a transport_id:1\n" +
 					"R58M12345AB            device usb:1-1 product:oriole model:Pixel_6 device:oriole transport_id:2\n"), nil
+			}
+			if len(args) >= 4 && args[2] == "reverse" && args[3] == "--remove" {
+				_, cleanupHasDeadline = ctx.Deadline()
 			}
 			return []byte("19554\n"), nil
 		},
@@ -366,10 +464,13 @@ func TestADBHelperParsingAndCommands(t *testing.T) {
 		t.Fatalf("SetupTunnel failed: %v", err)
 	}
 	if serial != "R58M12345AB" {
-		t.Fatalf("expected online serial R58M12345AB, got %q", serial)
+		t.Fatalf("expected physical usb device R58M12345AB over emulator, got %q", serial)
 	}
 	if err := cleanup(); err != nil {
 		t.Fatalf("cleanup failed: %v", err)
+	}
+	if !cleanupHasDeadline {
+		t.Fatalf("expected cleanup context to carry a timeout deadline")
 	}
 
 	if len(recorded) != 3 {
@@ -380,5 +481,23 @@ func TestADBHelperParsingAndCommands(t *testing.T) {
 	}
 	if got := strings.Join(recorded[2][1:], " "); got != "-s R58M12345AB reverse --remove tcp:19554" {
 		t.Fatalf("unexpected cleanup command: %q", got)
+	}
+}
+
+func TestADBHelperUnauthorizedDeviceError(t *testing.T) {
+	h := &ADBHelper{
+		adbPath: "/usr/bin/adb",
+		execFn: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) >= 1 && args[0] == "devices" {
+				return []byte("List of devices attached\n" +
+					"R58M99999ZZ            unauthorized usb:1-2 transport_id:3\n"), nil
+			}
+			return nil, nil
+		},
+	}
+
+	_, _, err := h.SetupTunnel(context.Background(), "", protocol.DefaultTCPPort)
+	if !errors.Is(err, ErrADBUnauthorized) {
+		t.Fatalf("expected ErrADBUnauthorized, got %v", err)
 	}
 }

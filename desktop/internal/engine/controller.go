@@ -13,6 +13,13 @@ import (
 	"github.com/acam-infra/voxrelay/desktop/internal/transport"
 )
 
+const (
+	minMicGainDB     = -12.0
+	maxMicGainDB     = 18.0
+	minSpeakerVolume = 0.0
+	maxSpeakerVolume = 1.5
+)
+
 // Config configures the VoxRelay desktop engine controller.
 type Config struct {
 	TCPPort            int
@@ -47,6 +54,7 @@ type Snapshot struct {
 	UDPAddr              string
 	LocalIPs             []string
 	Connected            bool
+	SessionID            uint32
 	DeviceName           string
 	ClientVersion        string
 	TransportMode        string
@@ -93,6 +101,26 @@ type Controller struct {
 	snap          Snapshot
 }
 
+func clampMicGainDB(db float64) float64 {
+	if db < minMicGainDB {
+		return minMicGainDB
+	}
+	if db > maxMicGainDB {
+		return maxMicGainDB
+	}
+	return db
+}
+
+func clampSpeakerVolume(vol float64) float64 {
+	if vol < minSpeakerVolume {
+		return minSpeakerVolume
+	}
+	if vol > maxSpeakerVolume {
+		return maxSpeakerVolume
+	}
+	return vol
+}
+
 // NewController constructs a new VoxRelay engine controller.
 func NewController(cfg Config, eng audio.AudioEngine) *Controller {
 	if cfg.TCPPort <= 0 {
@@ -101,9 +129,11 @@ func NewController(cfg Config, eng audio.AudioEngine) *Controller {
 	if cfg.UDPPort <= 0 {
 		cfg.UDPPort = protocol.DefaultUDPPort
 	}
+	cfg.MicGainDB = clampMicGainDB(cfg.MicGainDB)
 	if cfg.SpeakerVolume <= 0 {
 		cfg.SpeakerVolume = 1.0
 	}
+	cfg.SpeakerVolume = clampSpeakerVolume(cfg.SpeakerVolume)
 	if eng == nil {
 		eng = audio.NewEngine()
 	}
@@ -132,7 +162,7 @@ func NewController(cfg Config, eng audio.AudioEngine) *Controller {
 		},
 	}
 
-	eng.SetMicGainDB(cfg.MicGainDB)
+	// Android owns mic gain and speaker volume DSP; desktop forwards raw PCM16LE.
 	_, _ = c.RefreshDevices()
 	return c
 }
@@ -191,7 +221,7 @@ func (c *Controller) RefreshDevices() ([]audio.DeviceInfo, error) {
 	c.snap.Devices = append([]audio.DeviceInfo(nil), devs...)
 	c.snap.LocalIPs = discoverLocalIPs()
 
-	// Resolve or auto-select Loopback device.
+	// Resolve or auto-select Loopback device (excluding IsVirtualMic to avoid feedback loops).
 	if c.snap.LoopbackDeviceID == "" && c.cfg.LoopbackDeviceID != "" {
 		if d, ok := matchDevice(devs, c.cfg.LoopbackDeviceID); ok {
 			c.snap.LoopbackDeviceID = d.ID
@@ -200,7 +230,16 @@ func (c *Controller) RefreshDevices() ([]audio.DeviceInfo, error) {
 	}
 	if c.snap.LoopbackDeviceID == "" {
 		for _, d := range devs {
-			if d.IsDefault {
+			if d.IsDefault && !d.IsVirtualMic {
+				c.snap.LoopbackDeviceID = d.ID
+				c.snap.LoopbackDeviceName = d.Name
+				break
+			}
+		}
+	}
+	if c.snap.LoopbackDeviceID == "" {
+		for _, d := range devs {
+			if !d.IsVirtualMic {
 				c.snap.LoopbackDeviceID = d.ID
 				c.snap.LoopbackDeviceName = d.Name
 				break
@@ -329,6 +368,7 @@ func (c *Controller) Stop() error {
 	c.rmsDone = nil
 	c.snap.Running = false
 	c.snap.Connected = false
+	c.snap.SessionID = 0
 	c.snap.DeviceName = ""
 	c.snap.ClientVersion = ""
 	c.snap.TransportMode = ""
@@ -372,6 +412,16 @@ func (c *Controller) SetupUSBTunnel(ctx context.Context) (string, error) {
 		return "", err
 	}
 
+	// Tear down any previous tunnel BEFORE creating the new one so cleanup never
+	// removes the newly established reverse mapping.
+	c.mu.Lock()
+	prevCleanup := c.usbCleanup
+	c.usbCleanup = nil
+	c.mu.Unlock()
+	if prevCleanup != nil {
+		_ = prevCleanup()
+	}
+
 	serial, cleanup, err := c.adb.SetupTunnel(ctx, "", c.cfg.TCPPort)
 	if err != nil {
 		c.mu.Lock()
@@ -385,7 +435,6 @@ func (c *Controller) SetupUSBTunnel(ctx context.Context) (string, error) {
 	}
 
 	c.mu.Lock()
-	prevCleanup := c.usbCleanup
 	c.usbCleanup = cleanup
 	c.snap.ADBAvailable = true
 	c.snap.USBConnected = true
@@ -393,10 +442,6 @@ func (c *Controller) SetupUSBTunnel(ctx context.Context) (string, error) {
 	c.snap.USBStatus = fmt.Sprintf("Tunnel active (%s -> tcp:%d)", serial, c.cfg.TCPPort)
 	c.snap.LastError = ""
 	c.mu.Unlock()
-
-	if prevCleanup != nil {
-		_ = prevCleanup()
-	}
 
 	c.emitState()
 	return serial, nil
@@ -535,7 +580,9 @@ func (c *Controller) SetMicEnabled(enabled bool) {
 	virtID := c.snap.VirtualMicDeviceID
 	c.mu.Unlock()
 
-	if running && enabled {
+	if !enabled {
+		c.engine.StopVirtualMicOutput()
+	} else if running {
 		if err := c.engine.StartVirtualMicOutput(virtID); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -553,7 +600,9 @@ func (c *Controller) SetSpeakerEnabled(enabled bool) {
 	loopID := c.snap.LoopbackDeviceID
 	c.mu.Unlock()
 
-	if running && enabled {
+	if !enabled {
+		c.engine.StopLoopback()
+	} else if running {
 		if err := c.engine.StartLoopback(loopID, c.handleDownlinkPCM); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -585,32 +634,23 @@ func (c *Controller) SetSpeakerMuted(muted bool) {
 }
 
 func (c *Controller) SetMicGainDB(db float64) {
-	if db < -24 {
-		db = -24
-	}
-	if db > 24 {
-		db = 24
-	}
+	db = clampMicGainDB(db)
 	c.mu.Lock()
 	c.snap.MicGainDB = db
 	c.mu.Unlock()
 
-	c.engine.SetMicGainDB(db)
+	// Android owns mic gain DSP; desktop syncs state only.
 	c.syncControlToClient()
 	c.emitState()
 }
 
 func (c *Controller) SetSpeakerVolume(vol float64) {
-	if vol < 0 {
-		vol = 0
-	}
-	if vol > 2.0 {
-		vol = 2.0
-	}
+	vol = clampSpeakerVolume(vol)
 	c.mu.Lock()
 	c.snap.SpeakerVolume = vol
 	c.mu.Unlock()
 
+	// Android owns speaker volume DSP; desktop syncs state only.
 	c.syncControlToClient()
 	c.emitState()
 }
@@ -644,8 +684,12 @@ func (c *Controller) syncControlToClient() {
 }
 
 func (c *Controller) handleConnect(sess *transport.SessionInfo) {
+	if sess == nil {
+		return
+	}
 	c.mu.Lock()
 	c.snap.Connected = true
+	c.snap.SessionID = sess.SessionID
 	c.snap.DeviceName = sess.DeviceName
 	c.snap.ClientVersion = sess.ClientVersion
 	c.snap.TransportMode = sess.Transport
@@ -658,9 +702,13 @@ func (c *Controller) handleConnect(sess *transport.SessionInfo) {
 }
 
 func (c *Controller) handleDisconnect(sess *transport.SessionInfo, err error) {
-	_ = sess
 	c.mu.Lock()
+	if sess != nil && c.snap.SessionID != 0 && sess.SessionID != c.snap.SessionID {
+		c.mu.Unlock()
+		return
+	}
 	c.snap.Connected = false
+	c.snap.SessionID = 0
 	c.snap.DeviceName = ""
 	c.snap.ClientVersion = ""
 	c.snap.TransportMode = ""
@@ -678,30 +726,69 @@ func (c *Controller) handleDisconnect(sess *transport.SessionInfo, err error) {
 }
 
 func (c *Controller) handleControl(sess *transport.SessionInfo, ctrl *protocol.ControlPayload) {
-	_ = sess
+	if ctrl == nil {
+		return
+	}
 	c.mu.Lock()
+	if sess != nil && c.snap.SessionID != 0 && sess.SessionID != c.snap.SessionID {
+		c.mu.Unlock()
+		return
+	}
+	prevMicEnabled := c.snap.MicEnabled
+	prevSpkEnabled := c.snap.SpeakerEnabled
+	running := c.snap.Running
+	virtID := c.snap.VirtualMicDeviceID
+	loopID := c.snap.LoopbackDeviceID
+
 	c.snap.MicEnabled = ctrl.MicEnabled
 	c.snap.SpeakerEnabled = ctrl.SpeakerEnabled
 	c.snap.MicMuted = ctrl.MicMuted
 	c.snap.SpeakerMuted = ctrl.SpeakerMuted
-	c.snap.MicGainDB = ctrl.MicGainDB
-	if ctrl.SpeakerVolume > 0 {
-		c.snap.SpeakerVolume = ctrl.SpeakerVolume
+	c.snap.MicGainDB = clampMicGainDB(ctrl.MicGainDB)
+	if ctrl.SpeakerVolume >= 0 {
+		c.snap.SpeakerVolume = clampSpeakerVolume(ctrl.SpeakerVolume)
 	}
 	c.mu.Unlock()
 
+	// Stop or start WASAPI streams when Mic/Speaker enabled state changes.
+	if !ctrl.MicEnabled {
+		if prevMicEnabled {
+			c.engine.StopVirtualMicOutput()
+		}
+	} else if !prevMicEnabled && running {
+		if err := c.engine.StartVirtualMicOutput(virtID); err != nil {
+			c.mu.Lock()
+			c.snap.LastError = err.Error()
+			c.mu.Unlock()
+		}
+	}
+
+	if !ctrl.SpeakerEnabled {
+		if prevSpkEnabled {
+			c.engine.StopLoopback()
+		}
+	} else if !prevSpkEnabled && running {
+		if err := c.engine.StartLoopback(loopID, c.handleDownlinkPCM); err != nil {
+			c.mu.Lock()
+			c.snap.LastError = err.Error()
+			c.mu.Unlock()
+		}
+	}
+
 	c.engine.SetMicMuted(ctrl.MicMuted)
 	c.engine.SetSpeakerMuted(ctrl.SpeakerMuted)
-	c.engine.SetMicGainDB(ctrl.MicGainDB)
 	c.emitState()
 }
 
 func (c *Controller) handleUplinkAudio(sess *transport.SessionInfo, pkt *protocol.AudioPacket) {
-	_ = sess
 	if pkt == nil || len(pkt.Payload) == 0 || pkt.IsOpus() {
 		return
 	}
 	c.mu.RLock()
+	if sess != nil && c.snap.SessionID != 0 && sess.SessionID != c.snap.SessionID {
+		c.mu.RUnlock()
+		return
+	}
 	enabled := c.snap.MicEnabled && !c.snap.MicMuted
 	c.mu.RUnlock()
 	if !enabled {
@@ -717,24 +804,24 @@ func (c *Controller) handleDownlinkPCM(pcm []byte) {
 	c.mu.RLock()
 	srv := c.server
 	enabled := c.snap.Running && c.snap.Connected && c.snap.SpeakerEnabled && !c.snap.SpeakerMuted
-	vol := c.snap.SpeakerVolume
 	c.mu.RUnlock()
 
 	if !enabled || srv == nil {
 		return
 	}
-	if vol != 1.0 {
-		audio.ScalePCM16InPlace(pcm, vol)
-	}
+	// Forward raw PCM16LE without scaling; Android owns speaker volume DSP.
 	_ = srv.SendDownlinkPCM(pcm, audio.LoopbackChannels, uint64(time.Now().UnixMicro()))
 }
 
 func (c *Controller) handleStats(sess *transport.SessionInfo, stats *protocol.StatsPayload) {
-	_ = sess
 	if stats == nil {
 		return
 	}
 	c.mu.Lock()
+	if sess != nil && c.snap.SessionID != 0 && sess.SessionID != c.snap.SessionID {
+		c.mu.Unlock()
+		return
+	}
 	c.snap.RTTMS = stats.RTTMS
 	c.snap.UplinkLossPct = stats.UplinkLossPct
 	c.snap.DownlinkLossPct = stats.DownlinkLossPct
@@ -764,11 +851,21 @@ func (c *Controller) rmsPollLoop(ctx context.Context, done chan<- struct{}) {
 			dl := c.engine.DownlinkRMS()
 
 			c.mu.Lock()
-			c.snap.UplinkRMS = ul
-			c.snap.DownlinkRMS = dl
+			changed := ul != c.snap.UplinkRMS || dl != c.snap.DownlinkRMS
+			if changed {
+				c.snap.UplinkRMS = ul
+				c.snap.DownlinkRMS = dl
+			}
+			connected := c.snap.Connected
 			c.mu.Unlock()
 
-			c.emitState()
+			// Skip state emissions when disconnected and RMS levels are unchanged (0 idle wakeups).
+			if changed && (connected || ul > 0 || dl > 0) {
+				c.emitState()
+			} else if changed {
+				// Emit once when RMS decays back to zero after disconnect.
+				c.emitState()
+			}
 		}
 	}
 }
