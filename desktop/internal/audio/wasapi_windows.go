@@ -305,7 +305,7 @@ func readDeviceFriendlyName(mmd *wca.IMMDevice) string {
 	if err := ps.GetValue(&wca.PKEY_Device_FriendlyName, &pv); err != nil {
 		return ""
 	}
-	defer propVariantClear(&pv)
+	// Note: go-wca PROPVARIANT.String() already calls ole.CoTaskMemFree(uintptr(v)).
 	return pv.String()
 }
 
