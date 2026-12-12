@@ -508,3 +508,84 @@ func TestLocalPrivacyMuteAndDisableAuthority(t *testing.T) {
 		t.Fatalf("expected SpeakerVolume=0.5, got %f", snap.SpeakerVolume)
 	}
 }
+
+type mockBTStatusProvider struct {
+	listening bool
+}
+
+func (m mockBTStatusProvider) BluetoothListening() bool {
+	return m.listening
+}
+
+func TestClassifyIPv4AddrsSeparatesLANAndWiFiDirect(t *testing.T) {
+	input := []net.IP{
+		nil,
+		net.ParseIP("127.0.0.1"),
+		net.ParseIP("169.254.10.2"),
+		net.ParseIP("fe80::1"),
+		net.ParseIP("2001:db8::1"),
+		net.ParseIP("192.168.1.42"),
+		net.ParseIP("192.168.49.1"),
+		net.ParseIP("10.0.0.5"),
+		net.ParseIP("192.168.137.1"),
+		net.ParseIP("192.168.1.42"),  // duplicate LAN
+		net.ParseIP("192.168.137.1"), // duplicate hotspot
+	}
+
+	lanIPs, wdIPs := classifyIPv4Addrs(input)
+	wantLAN := []string{"192.168.1.42", "10.0.0.5"}
+	wantWD := []string{"192.168.49.1", "192.168.137.1"}
+
+	if len(lanIPs) != len(wantLAN) {
+		t.Fatalf("lanIPs: want %v, got %v", wantLAN, lanIPs)
+	}
+	for i := range wantLAN {
+		if lanIPs[i] != wantLAN[i] {
+			t.Fatalf("lanIPs[%d]: want %q, got %q", i, wantLAN[i], lanIPs[i])
+		}
+	}
+	if len(wdIPs) != len(wantWD) {
+		t.Fatalf("wifiDirectIPs: want %v, got %v", wantWD, wdIPs)
+	}
+	for i := range wantWD {
+		if wdIPs[i] != wantWD[i] {
+			t.Fatalf("wifiDirectIPs[%d]: want %q, got %q", i, wantWD[i], wdIPs[i])
+		}
+	}
+}
+
+func TestBluetoothStatusProviderHelper(t *testing.T) {
+	if bluetoothListeningFrom(nil) {
+		t.Fatalf("expected nil provider to return false")
+	}
+	if bluetoothListeningFrom(struct{}{}) {
+		t.Fatalf("expected non-provider to return false")
+	}
+	if bluetoothListeningFrom(mockBTStatusProvider{listening: false}) {
+		t.Fatalf("expected listening=false provider to return false")
+	}
+	if !bluetoothListeningFrom(mockBTStatusProvider{listening: true}) {
+		t.Fatalf("expected listening=true provider to return true")
+	}
+}
+
+func TestSnapshotClonesWiFiDirectIPs(t *testing.T) {
+	eng := &mockAudioEngine{}
+	ctrl := NewController(DefaultConfig(), eng)
+	defer ctrl.Close()
+
+	ctrl.mu.Lock()
+	ctrl.snap.WiFiDirectIPs = []string{"192.168.137.1"}
+	ctrl.mu.Unlock()
+
+	snap := ctrl.Snapshot()
+	if len(snap.WiFiDirectIPs) != 1 || snap.WiFiDirectIPs[0] != "192.168.137.1" {
+		t.Fatalf("unexpected WiFiDirectIPs: %v", snap.WiFiDirectIPs)
+	}
+	snap.WiFiDirectIPs[0] = "0.0.0.0"
+
+	snap2 := ctrl.Snapshot()
+	if len(snap2.WiFiDirectIPs) != 1 || snap2.WiFiDirectIPs[0] != "192.168.137.1" {
+		t.Fatalf("mutating snapshot slice altered controller state: %v", snap2.WiFiDirectIPs)
+	}
+}

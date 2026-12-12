@@ -101,12 +101,24 @@ func main() {
 	}
 
 	snap := ctrl.Snapshot()
-	log.Printf("VoxRelay headless server listening on TCP %s / UDP %s", snap.TCPAddr, snap.UDPAddr)
+	log.Printf("VoxRelay headless server listening on TCP %s / UDP %s (UDP 19556 auto-discovery active)", snap.TCPAddr, snap.UDPAddr)
 	if len(snap.LocalIPs) > 0 {
-		log.Printf("LAN IPs: %s", strings.Join(snap.LocalIPs, ", "))
+		log.Printf("Wi-Fi LAN IPs:            %s", strings.Join(snap.LocalIPs, ", "))
+	} else {
+		log.Printf("Wi-Fi LAN IPs:            None detected")
 	}
-	log.Printf("Loopback device:    %s", valueOr(snap.LoopbackDeviceName, "System Default"))
-	log.Printf("Virtual Mic output: %s", valueOr(snap.VirtualMicDeviceName, "None"))
+	if len(snap.WiFiDirectIPs) > 0 {
+		log.Printf("Wi-Fi Direct/Hotspot IPs: %s", strings.Join(snap.WiFiDirectIPs, ", "))
+	} else {
+		log.Printf("Wi-Fi Direct/Hotspot IPs: Not detected")
+	}
+	btStatus := "Unavailable"
+	if snap.BluetoothReady {
+		btStatus = "Listening"
+	}
+	log.Printf("Bluetooth RFCOMM:         %s", btStatus)
+	log.Printf("Loopback device:          %s", valueOr(snap.LoopbackDeviceName, "System Default"))
+	log.Printf("Virtual Mic output:       %s", valueOr(snap.VirtualMicDeviceName, "None"))
 	if snap.LastError != "" {
 		log.Printf("Audio notice: %s", snap.LastError)
 	}

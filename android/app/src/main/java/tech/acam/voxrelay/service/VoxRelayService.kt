@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -50,6 +51,7 @@ import tech.acam.voxrelay.protocol.TcpFrame
 import tech.acam.voxrelay.protocol.TcpStreamMux
 import tech.acam.voxrelay.protocol.UdpAudioSocket
 import tech.acam.voxrelay.protocol.WireConstants
+import tech.acam.voxrelay.transport.BluetoothHelper
 import tech.acam.voxrelay.ui.MainActivity
 import java.io.IOException
 import java.net.DatagramSocket
@@ -65,6 +67,8 @@ import kotlin.coroutines.coroutineContext
 
 enum class ConnectionMode {
     WIFI_UDP,
+    WIFI_DIRECT,
+    BLUETOOTH,
     USB_TCP
 }
 
@@ -83,6 +87,9 @@ data class RelayUiState(
     val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val mode: ConnectionMode = ConnectionMode.WIFI_UDP,
     val wifiHost: String = "192.168.1.100",
+    val wifiDirectHost: String = "192.168.49.1",
+    val bluetoothDeviceAddress: String = "",
+    val bluetoothDeviceName: String = "",
     val tcpPort: Int = WireConstants.DEFAULT_TCP_PORT,
     val serverName: String = "",
     val sessionId: Long = 0L,
@@ -97,7 +104,12 @@ data class RelayUiState(
     val lastError: String? = null
 ) {
     val activeHost: String
-        get() = if (mode == ConnectionMode.USB_TCP) "127.0.0.1" else wifiHost
+        get() = when (mode) {
+            ConnectionMode.USB_TCP -> "127.0.0.1"
+            ConnectionMode.WIFI_DIRECT -> wifiDirectHost
+            ConnectionMode.BLUETOOTH -> bluetoothDeviceName.ifBlank { bluetoothDeviceAddress }
+            ConnectionMode.WIFI_UDP -> wifiHost
+        }
 }
 
 /**
@@ -129,6 +141,7 @@ class VoxRelayService : Service() {
         val tcpPort: Int
     ) {
         @Volatile var socket: Socket? = null
+        @Volatile var bluetoothSocket: BluetoothSocket? = null
         @Volatile var udpSocket: UdpAudioSocket? = null
         @Volatile var mux: TcpStreamMux? = null
         @Volatile var serverAddr: InetAddress? = null
@@ -150,21 +163,26 @@ class VoxRelayService : Service() {
         @Volatile var udpRxJob: Job? = null
         @Volatile var udpKeepaliveJob: Job? = null
 
-        fun closeTcpSocket() {
+        fun closeStreamTransport() {
             try {
                 socket?.close()
             } catch (_: Exception) {
             }
+            try {
+                bluetoothSocket?.close()
+            } catch (_: Exception) {
+            }
         }
 
-        fun closeSockets() {
-            closeTcpSocket()
+        fun closeTransport() {
+            closeStreamTransport()
             try {
                 udpSocket?.close()
             } catch (_: Exception) {
             }
             mux = null
             socket = null
+            bluetoothSocket = null
             udpSocket = null
         }
 
@@ -231,8 +249,12 @@ class VoxRelayService : Service() {
             ACTION_CONNECT -> {
                 val modeName = intent.getStringExtra(EXTRA_MODE) ?: ConnectionMode.WIFI_UDP.name
                 val mode = runCatching { ConnectionMode.valueOf(modeName) }.getOrDefault(ConnectionMode.WIFI_UDP)
-                val host = intent.getStringExtra(EXTRA_HOST)
-                    ?: if (mode == ConnectionMode.USB_TCP) "127.0.0.1" else _uiState.value.wifiHost
+                val host = intent.getStringExtra(EXTRA_HOST) ?: when (mode) {
+                    ConnectionMode.USB_TCP -> "127.0.0.1"
+                    ConnectionMode.WIFI_DIRECT -> _uiState.value.wifiDirectHost
+                    ConnectionMode.BLUETOOTH -> _uiState.value.bluetoothDeviceAddress
+                    ConnectionMode.WIFI_UDP -> _uiState.value.wifiHost
+                }
                 val port = intent.getIntExtra(EXTRA_PORT, WireConstants.DEFAULT_TCP_PORT)
                 startSession(mode, host, port)
             }
@@ -255,7 +277,7 @@ class VoxRelayService : Service() {
         val prev = activeSession
         activeSession = null
         prev?.cancelWorkers()
-        prev?.closeSockets()
+        prev?.closeTransport()
         prev?.connectionJob?.cancel()
         if (prev != null) {
             drainAndRecycleUplinkQueue(prev)
@@ -278,9 +300,24 @@ class VoxRelayService : Service() {
         return activeSession === session && sessionGeneration.get() == session.generation
     }
 
+    private fun isUdpTransport(transport: String): Boolean {
+        return transport == WireConstants.TRANSPORT_UDP ||
+            transport == WireConstants.TRANSPORT_WIFI_DIRECT
+    }
+
+    private fun isStreamTransport(transport: String): Boolean {
+        return transport == WireConstants.TRANSPORT_TCP ||
+            transport == WireConstants.TRANSPORT_BLUETOOTH
+    }
+
     fun startSession(mode: ConnectionMode, host: String, tcpPort: Int) {
         val trimmedHost = host.trim()
-        val targetHost = if (mode == ConnectionMode.USB_TCP) "127.0.0.1" else trimmedHost.ifBlank { _uiState.value.wifiHost }
+        val targetHost = when (mode) {
+            ConnectionMode.USB_TCP -> "127.0.0.1"
+            ConnectionMode.WIFI_DIRECT -> trimmedHost.ifBlank { _uiState.value.wifiDirectHost }
+            ConnectionMode.BLUETOOTH -> trimmedHost.ifBlank { _uiState.value.bluetoothDeviceAddress }
+            ConnectionMode.WIFI_UDP -> trimmedHost.ifBlank { _uiState.value.wifiHost }
+        }
         val targetPort = tcpPort.coerceIn(1, 65535)
 
         val gen = sessionGeneration.incrementAndGet()
@@ -298,6 +335,8 @@ class VoxRelayService : Service() {
             it.copy(
                 mode = mode,
                 wifiHost = if (mode == ConnectionMode.WIFI_UDP && trimmedHost.isNotBlank()) trimmedHost else it.wifiHost,
+                wifiDirectHost = if (mode == ConnectionMode.WIFI_DIRECT && trimmedHost.isNotBlank()) trimmedHost else it.wifiDirectHost,
+                bluetoothDeviceAddress = if (mode == ConnectionMode.BLUETOOTH && trimmedHost.isNotBlank()) trimmedHost else it.bluetoothDeviceAddress,
                 tcpPort = targetPort,
                 status = ConnectionStatus.CONNECTING,
                 lastError = null
@@ -311,7 +350,7 @@ class VoxRelayService : Service() {
             // before starting the new generation so old handlers can never interfere.
             if (previous != null) {
                 previous.cancelWorkers()
-                previous.closeSockets()
+                previous.closeTransport()
                 previous.connectionJob?.cancel()
                 try {
                     previous.connectionJob?.join()
@@ -352,7 +391,7 @@ class VoxRelayService : Service() {
         serviceScope.launch(NonCancellable + audioControlDispatcher) {
             if (previous != null) {
                 previous.cancelWorkers()
-                previous.closeSockets()
+                previous.closeTransport()
                 previous.connectionJob?.cancel()
                 try {
                     previous.connectionJob?.join()
@@ -464,7 +503,7 @@ class VoxRelayService : Service() {
                 updateNotification()
             } finally {
                 session.cancelWorkers()
-                session.closeSockets()
+                session.closeTransport()
                 drainAndRecycleUplinkQueue(session)
                 withContext(NonCancellable + audioControlDispatcher) {
                     if (isCurrentSession(session)) {
@@ -498,31 +537,55 @@ class VoxRelayService : Service() {
         }
         updateNotification()
 
-        val socket = Socket()
-        socket.tcpNoDelay = true
-        socket.keepAlive = true
-        session.socket = socket
-        socket.connect(InetSocketAddress(session.host, session.tcpPort), 5000)
+        val mux: TcpStreamMux
+        val requestedTransport: String
+        val udpSocket: UdpAudioSocket?
+        val requestedSpeakerChannels: Int
 
-        if (!isCurrentSession(session) || !wantConnected.get()) {
-            session.closeSockets()
-            return
-        }
+        if (session.mode == ConnectionMode.BLUETOOTH) {
+            val btSocket = BluetoothHelper.connectRfcomm(this, session.host)
+            session.bluetoothSocket = btSocket
 
-        val mux = TcpStreamMux(socket.getInputStream(), socket.getOutputStream())
-        session.mux = mux
+            if (!isCurrentSession(session) || !wantConnected.get()) {
+                session.closeTransport()
+                return
+            }
 
-        val requestedTransport = if (session.mode == ConnectionMode.USB_TCP) {
-            WireConstants.TRANSPORT_TCP
+            mux = TcpStreamMux(btSocket.inputStream, btSocket.outputStream)
+            session.mux = mux
+            requestedTransport = WireConstants.TRANSPORT_BLUETOOTH
+            udpSocket = null
+            // Mono speaker + mono mic fits Bluetooth Classic EDR bandwidth cleanly without stutter.
+            requestedSpeakerChannels = 1
         } else {
-            WireConstants.TRANSPORT_UDP
+            val socket = Socket()
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            session.socket = socket
+            socket.connect(InetSocketAddress(session.host, session.tcpPort), 5000)
+
+            if (!isCurrentSession(session) || !wantConnected.get()) {
+                session.closeTransport()
+                return
+            }
+
+            mux = TcpStreamMux(socket.getInputStream(), socket.getOutputStream())
+            session.mux = mux
+
+            requestedTransport = when (session.mode) {
+                ConnectionMode.USB_TCP -> WireConstants.TRANSPORT_TCP
+                ConnectionMode.WIFI_DIRECT -> WireConstants.TRANSPORT_WIFI_DIRECT
+                else -> WireConstants.TRANSPORT_UDP
+            }
+
+            udpSocket = if (isUdpTransport(requestedTransport)) {
+                openUdpSocketPreferred()
+            } else {
+                null
+            }
+            requestedSpeakerChannels = WireConstants.DEFAULT_SPEAKER_CHANNELS
         }
 
-        val udpSocket = if (requestedTransport == WireConstants.TRANSPORT_UDP) {
-            openUdpSocketPreferred()
-        } else {
-            null
-        }
         session.udpSocket = udpSocket
 
         val state = _uiState.value
@@ -533,7 +596,7 @@ class VoxRelayService : Service() {
             speakerEnabled = state.speakerEnabled,
             sampleRate = WireConstants.DEFAULT_SAMPLE_RATE,
             micChannels = WireConstants.DEFAULT_MIC_CHANNELS,
-            speakerChannels = WireConstants.DEFAULT_SPEAKER_CHANNELS,
+            speakerChannels = requestedSpeakerChannels,
             frameMs = WireConstants.DEFAULT_FRAME_MS,
             transport = requestedTransport,
             udpPort = udpSocket?.boundPort ?: WireConstants.DEFAULT_UDP_PORT
@@ -559,13 +622,17 @@ class VoxRelayService : Service() {
         }
 
         if (!isCurrentSession(session) || !wantConnected.get()) {
-            session.closeSockets()
+            session.closeTransport()
             return
         }
 
         session.sessionId = ack.sessionId
         session.transport = ack.transport
-        session.serverAddr = InetAddress.getByName(session.host)
+        session.serverAddr = if (session.mode == ConnectionMode.BLUETOOTH) {
+            null
+        } else {
+            InetAddress.getByName(session.host)
+        }
         session.serverUdpPort = ack.udpPort
 
         jitterBuffer.reset()
@@ -598,14 +665,14 @@ class VoxRelayService : Service() {
         session.uplinkSenderJob = serviceScope.launch {
             runUplinkSenderLoop(session, mux, udpSocket)
         }
-        session.udpRxJob = if (session.transport == WireConstants.TRANSPORT_UDP && udpSocket != null) {
+        session.udpRxJob = if (isUdpTransport(session.transport) && udpSocket != null) {
             serviceScope.launch {
                 runUdpReceiveLoop(session, udpSocket)
             }
         } else {
             null
         }
-        session.udpKeepaliveJob = if (session.transport == WireConstants.TRANSPORT_UDP && udpSocket != null) {
+        session.udpKeepaliveJob = if (isUdpTransport(session.transport) && udpSocket != null) {
             serviceScope.launch {
                 runUdpPunchAndKeepaliveLoop(session, udpSocket)
             }
@@ -615,7 +682,7 @@ class VoxRelayService : Service() {
 
         try {
             while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive) {
-                val frame = mux.readFrame() ?: throw IOException("Server closed TCP stream")
+                val frame = mux.readFrame() ?: throw IOException("Server closed stream")
                 if (!isCurrentSession(session)) break
                 when (frame) {
                     is TcpFrame.Control -> handleControlFrame(session, frame.frame)
@@ -669,7 +736,7 @@ class VoxRelayService : Service() {
 
         while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive && !udpSocket.socket.isClosed) {
             delay(UDP_KEEPALIVE_INTERVAL_MS)
-            if (!_uiState.value.micEnabled && session.transport == WireConstants.TRANSPORT_UDP) {
+            if (!_uiState.value.micEnabled && isUdpTransport(session.transport)) {
                 sendUdpRegistrationProbe(session, udpSocket)
             }
         }
@@ -709,12 +776,13 @@ class VoxRelayService : Service() {
                     payload = pcm16Le
                 )
 
-                if (session.transport == WireConstants.TRANSPORT_TCP) {
+                if (isStreamTransport(session.transport)) {
+                    // Reliable stream mode (USB TCP or Bluetooth RFCOMM): FEC disabled.
                     try {
                         mux.writeAudio(packet)
                     } catch (e: Exception) {
-                        Log.w(TAG, "TCP uplink audio write failed (gen=${session.generation}): ${e.message}")
-                        session.closeTcpSocket()
+                        Log.w(TAG, "Stream uplink audio write failed (gen=${session.generation}): ${e.message}")
+                        session.closeStreamTransport()
                         shouldBreak = true
                     }
                 } else {
@@ -768,8 +836,8 @@ class VoxRelayService : Service() {
 
             val sinceLastPongMs = SystemClock.elapsedRealtime() - session.lastPongElapsedMs.get()
             if (sinceLastPongMs > PONG_TIMEOUT_MS) {
-                Log.w(TAG, "Pong timeout (${sinceLastPongMs}ms > ${PONG_TIMEOUT_MS}ms, gen=${session.generation}); closing socket")
-                session.closeTcpSocket()
+                Log.w(TAG, "Pong timeout (${sinceLastPongMs}ms > ${PONG_TIMEOUT_MS}ms, gen=${session.generation}); closing transport")
+                session.closeStreamTransport()
                 break
             }
 
@@ -807,7 +875,7 @@ class VoxRelayService : Service() {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Ping/stats send failed (gen=${session.generation}): ${e.message}")
-                session.closeTcpSocket()
+                session.closeStreamTransport()
                 break
             }
         }
@@ -864,7 +932,7 @@ class VoxRelayService : Service() {
                         )
                     } catch (e: Exception) {
                         Log.w(TAG, "Pong reply failed (gen=${session.generation}): ${e.message}")
-                        session.closeTcpSocket()
+                        session.closeStreamTransport()
                     }
                 }
             }
@@ -931,7 +999,29 @@ class VoxRelayService : Service() {
             return
         }
         if (!_uiState.value.speakerEnabled) return
-        jitterBuffer.pushPacket(packet)
+
+        // Downlink AudioTrack runs at 48 kHz stereo; upmix mono Bluetooth downlink frames cleanly.
+        val normalized = if (!packet.isFec && packet.channels == 1) {
+            packet.copy(channels = 2, payload = monoToStereoPcm16Le(packet.payload))
+        } else {
+            packet
+        }
+        jitterBuffer.pushPacket(normalized)
+    }
+
+    private fun monoToStereoPcm16Le(mono: ByteArray): ByteArray {
+        val sampleCount = mono.size / 2
+        val stereo = ByteArray(sampleCount * 4)
+        for (i in 0 until sampleCount) {
+            val lo = mono[i * 2]
+            val hi = mono[i * 2 + 1]
+            val dst = i * 4
+            stereo[dst] = lo
+            stereo[dst + 1] = hi
+            stereo[dst + 2] = lo
+            stereo[dst + 3] = hi
+        }
+        return stereo
     }
 
     private fun scheduleReconfigureAudioPaths(session: SessionContext, forceRestart: Boolean = false) {
@@ -1028,7 +1118,7 @@ class VoxRelayService : Service() {
                 sendControlStateLocked(mux)
             } catch (e: Exception) {
                 Log.w(TAG, "Control state send failed (gen=${session.generation}): ${e.message}")
-                session.closeTcpSocket()
+                session.closeStreamTransport()
             }
         }
     }
@@ -1105,8 +1195,8 @@ class VoxRelayService : Service() {
 
     /**
      * Scopes WakeLock and WifiLock strictly to active streaming (CONNECTED with at least one
-     * audio direction enabled). Releases both locks immediately on disconnect, reconnect backoff,
-     * or when both mic and speaker are disabled.
+     * audio direction enabled). WifiLock is acquired ONLY for Wi-Fi UDP / Wi-Fi Direct modes
+     * and never for Bluetooth or USB TCP.
      */
     private fun updatePowerLocks(session: SessionContext?) {
         val state = _uiState.value
@@ -1118,7 +1208,9 @@ class VoxRelayService : Service() {
 
         if (session != null && activeStreaming) {
             acquireWakeLock()
-            if (session.transport == WireConstants.TRANSPORT_UDP && session.mode == ConnectionMode.WIFI_UDP) {
+            val needsWifiLock = isUdpTransport(session.transport) &&
+                (session.mode == ConnectionMode.WIFI_UDP || session.mode == ConnectionMode.WIFI_DIRECT)
+            if (needsWifiLock) {
                 acquireWifiLock()
             } else {
                 releaseWifiLock()
@@ -1191,7 +1283,12 @@ class VoxRelayService : Service() {
             ConnectionStatus.DISCONNECTED -> "VoxRelay Idle"
         }
 
-        val transportLabel = if (s.mode == ConnectionMode.USB_TCP) "USB TCP" else "Wi-Fi UDP"
+        val transportLabel = when (s.mode) {
+            ConnectionMode.USB_TCP -> "USB TCP"
+            ConnectionMode.WIFI_DIRECT -> "Wi-Fi Direct"
+            ConnectionMode.BLUETOOTH -> "Bluetooth"
+            ConnectionMode.WIFI_UDP -> "Wi-Fi UDP"
+        }
         val micLabel = when {
             !s.micEnabled -> "Mic Off"
             s.micMuted -> "Mic Muted"
@@ -1357,6 +1454,19 @@ class VoxRelayService : Service() {
 
         fun setWifiHost(host: String) {
             _uiState.update { it.copy(wifiHost = host) }
+        }
+
+        fun setWifiDirectHost(host: String) {
+            _uiState.update { it.copy(wifiDirectHost = host) }
+        }
+
+        fun setBluetoothDevice(address: String, name: String) {
+            _uiState.update {
+                it.copy(
+                    bluetoothDeviceAddress = address,
+                    bluetoothDeviceName = name
+                )
+            }
         }
 
         fun setHost(host: String) {

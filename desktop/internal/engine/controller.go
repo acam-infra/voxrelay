@@ -27,6 +27,20 @@ type downlinkFrame struct {
 	timestampUS uint64
 }
 
+type btStatusProvider interface {
+	BluetoothListening() bool
+}
+
+func bluetoothListeningFrom(v any) bool {
+	if v == nil {
+		return false
+	}
+	if p, ok := v.(btStatusProvider); ok {
+		return p.BluetoothListening()
+	}
+	return false
+}
+
 type downlinkSession struct {
 	ch   chan downlinkFrame
 	stop chan struct{}
@@ -84,6 +98,8 @@ type Snapshot struct {
 	TCPAddr              string
 	UDPAddr              string
 	LocalIPs             []string
+	WiFiDirectIPs        []string
+	BluetoothReady       bool
 	Connected            bool
 	SessionID            uint32
 	DeviceName           string
@@ -188,6 +204,8 @@ func NewController(cfg Config, eng audio.AudioEngine) *Controller {
 		usbStatus = "Idle (click Setup USB Tunnel)"
 	}
 
+	lanIPs, wifiDirectIPs := discoverNetworkIPs()
+
 	c := &Controller{
 		cfg:              cfg,
 		engine:           eng,
@@ -196,7 +214,8 @@ func NewController(cfg Config, eng audio.AudioEngine) *Controller {
 		snap: Snapshot{
 			TCPPort:        cfg.TCPPort,
 			UDPPort:        cfg.UDPPort,
-			LocalIPs:       discoverLocalIPs(),
+			LocalIPs:       lanIPs,
+			WiFiDirectIPs:  wifiDirectIPs,
 			ADBAvailable:   adbAvail,
 			USBStatus:      usbStatus,
 			MicEnabled:     cfg.MicEnabled,
@@ -231,6 +250,9 @@ func (c *Controller) cloneSnapshotLocked() Snapshot {
 	if len(c.snap.LocalIPs) > 0 {
 		cp.LocalIPs = append([]string(nil), c.snap.LocalIPs...)
 	}
+	if len(c.snap.WiFiDirectIPs) > 0 {
+		cp.WiFiDirectIPs = append([]string(nil), c.snap.WiFiDirectIPs...)
+	}
 	if len(c.snap.Devices) > 0 {
 		cp.Devices = append([]audio.DeviceInfo(nil), c.snap.Devices...)
 	}
@@ -261,9 +283,13 @@ func (c *Controller) RefreshDevices() ([]audio.DeviceInfo, error) {
 		return nil, err
 	}
 
+	lanIPs, wifiDirectIPs := discoverNetworkIPs()
+
 	c.mu.Lock()
 	c.snap.Devices = append([]audio.DeviceInfo(nil), devs...)
-	c.snap.LocalIPs = discoverLocalIPs()
+	c.snap.LocalIPs = lanIPs
+	c.snap.WiFiDirectIPs = wifiDirectIPs
+	c.snap.BluetoothReady = c.snap.Running && c.server != nil && bluetoothListeningFrom(c.server)
 
 	// Resolve or auto-select Loopback device (excluding IsVirtualMic to avoid feedback loops).
 	if c.snap.LoopbackDeviceID == "" && c.cfg.LoopbackDeviceID != "" {
@@ -364,7 +390,8 @@ func (c *Controller) Start(ctx context.Context) error {
 	c.snap.TCPAddr = srv.TCPAddr()
 	c.snap.UDPAddr = srv.UDPAddr()
 	c.snap.UDPPort = srv.UDPPort()
-	c.snap.LocalIPs = discoverLocalIPs()
+	c.snap.LocalIPs, c.snap.WiFiDirectIPs = discoverNetworkIPs()
+	c.snap.BluetoothReady = bluetoothListeningFrom(srv)
 	c.snap.LastError = ""
 	c.mu.Unlock()
 
@@ -392,6 +419,7 @@ func (c *Controller) Stop() error {
 	c.remoteMicDisabled = false
 	c.remoteMicMuted = false
 	c.snap.Running = false
+	c.snap.BluetoothReady = false
 	c.snap.Connected = false
 	c.snap.SessionID = 0
 	c.snap.DeviceName = ""
@@ -1071,12 +1099,47 @@ func matchDevice(devs []audio.DeviceInfo, query string) (audio.DeviceInfo, bool)
 	return audio.DeviceInfo{}, false
 }
 
-func discoverLocalIPs() []string {
+func isWiFiDirectOrHotspotIP(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return v4[0] == 192 && v4[1] == 168 && (v4[2] == 49 || v4[2] == 137)
+}
+
+func classifyIPv4Addrs(raw []net.IP) (lanIPs []string, wifiDirectIPs []string) {
+	seenLAN := make(map[string]struct{}, len(raw))
+	seenWD := make(map[string]struct{}, 2)
+	for _, ip := range raw {
+		if ip == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+			continue
+		}
+		s := v4.String()
+		if isWiFiDirectOrHotspotIP(v4) {
+			if _, dup := seenWD[s]; !dup {
+				seenWD[s] = struct{}{}
+				wifiDirectIPs = append(wifiDirectIPs, s)
+			}
+			continue
+		}
+		if _, dup := seenLAN[s]; !dup {
+			seenLAN[s] = struct{}{}
+			lanIPs = append(lanIPs, s)
+		}
+	}
+	return lanIPs, wifiDirectIPs
+}
+
+func discoverNetworkIPs() (lanIPs []string, wifiDirectIPs []string) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	ips := make([]string, 0, 4)
+	raw := make([]net.IP, 0, 8)
 	for _, iface := range ifaces {
 		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
 			continue
@@ -1090,12 +1153,18 @@ func discoverLocalIPs() []string {
 			if !ok || ipNet.IP == nil {
 				continue
 			}
-			v4 := ipNet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
-				continue
-			}
-			ips = append(ips, v4.String())
+			raw = append(raw, ipNet.IP)
 		}
 	}
-	return ips
+	return classifyIPv4Addrs(raw)
+}
+
+func discoverLocalIPs() []string {
+	lanIPs, _ := discoverNetworkIPs()
+	return lanIPs
+}
+
+func discoverWiFiDirectIPs() []string {
+	_, wifiDirectIPs := discoverNetworkIPs()
+	return wifiDirectIPs
 }

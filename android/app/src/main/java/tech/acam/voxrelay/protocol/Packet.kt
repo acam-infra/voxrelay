@@ -11,6 +11,7 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -19,6 +20,9 @@ import java.nio.charset.StandardCharsets
 object WireConstants {
     const val DEFAULT_TCP_PORT: Int = 19554
     const val DEFAULT_UDP_PORT: Int = 19555
+    const val DEFAULT_DISCOVERY_PORT: Int = 19556
+    const val DISCOVERY_PROBE: String = "VOXRELAY_DISCOVER"
+    const val BLUETOOTH_SERVICE_UUID: String = "7a520001-8c3e-4d9a-b1f2-6e4c8a9b0101"
 
     const val MAGIC_CONTROL: Int = 0x56585243 // "VXRC"
     const val MAGIC_AUDIO: Int = 0x56585241   // "VXRA"
@@ -47,6 +51,8 @@ object WireConstants {
     const val TYPE_STATS: String = "stats"
 
     const val TRANSPORT_UDP: String = "udp"
+    const val TRANSPORT_WIFI_DIRECT: String = "wifi_direct"
+    const val TRANSPORT_BLUETOOTH: String = "bluetooth"
     const val TRANSPORT_TCP: String = "tcp"
 }
 
@@ -160,7 +166,7 @@ data class AudioPacket(
 }
 
 /**
- * JSON Control Frame envelope over TCP:
+ * JSON Control Frame envelope over TCP or Bluetooth RFCOMM stream:
  * `[4B Magic "VXRC" (0x56585243)][4B Length uint32 BE (max 1048576)][Length B UTF-8 JSON]`
  */
 data class ControlFrame(
@@ -356,19 +362,22 @@ sealed class TcpFrame {
 }
 
 /**
- * Thread-safe multiplexed TCP reader/writer supporting interleaved VXRC control frames
- * and VXRA binary audio packets over a single TCP stream (for USB adb reverse / TCP mode).
+ * Thread-safe multiplexed stream reader/writer supporting interleaved VXRC control frames
+ * and VXRA binary audio packets over any reliable byte stream (TCP socket for USB adb reverse
+ * or BluetoothSocket RFCOMM stream).
  */
 class TcpStreamMux(
     inputStream: InputStream,
     outputStream: OutputStream
 ) {
+    constructor(socket: Socket) : this(socket.getInputStream(), socket.getOutputStream())
+
     private val input = DataInputStream(BufferedInputStream(inputStream, 16384))
     private val output = BufferedOutputStream(outputStream, 16384)
     private val writeLock = Any()
 
     /**
-     * Reads the next frame from the TCP stream.
+     * Reads the next frame from the stream.
      * Returns null on clean EOF at a frame boundary.
      */
     fun readFrame(): TcpFrame? {

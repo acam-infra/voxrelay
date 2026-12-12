@@ -13,8 +13,9 @@ import (
 
 const (
 	// Default network ports.
-	DefaultTCPPort = 19554
-	DefaultUDPPort = 19555
+	DefaultTCPPort       = 19554
+	DefaultUDPPort       = 19555
+	DefaultDiscoveryPort = 19556
 
 	// Wire protocol version.
 	ProtocolVersion uint8 = 1
@@ -52,8 +53,13 @@ const (
 	MsgTypeStats    = "stats"
 
 	// Transport mode identifiers.
-	TransportUDP = "udp"
-	TransportTCP = "tcp"
+	TransportUDP        = "udp"
+	TransportTCP        = "tcp"
+	TransportWiFiDirect = "wifi_direct"
+	TransportBluetooth  = "bluetooth"
+
+	// Bluetooth Classic RFCOMM SDP service UUID.
+	BluetoothServiceUUID = "7a520001-8c3e-4d9a-b1f2-6e4c8a9b0101"
 
 	// Default audio format parameters.
 	DefaultSampleRate      = 48000

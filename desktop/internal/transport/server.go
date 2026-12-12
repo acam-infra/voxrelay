@@ -42,6 +42,9 @@ type ServerConfig struct {
 	PongTimeout      time.Duration
 	StatsInterval    time.Duration
 	HandshakeTimeout time.Duration
+	DisableBluetooth bool
+	DisableDiscovery bool
+	DiscoveryPort    int
 }
 
 // DefaultServerConfig returns production defaults matching Wire Protocol v1.
@@ -63,6 +66,7 @@ func DefaultServerConfig() ServerConfig {
 		PongTimeout:      defaultPongTimeout,
 		StatsInterval:    1 * time.Second,
 		HandshakeTimeout: 5 * time.Second,
+		DiscoveryPort:    protocol.DefaultDiscoveryPort,
 	}
 }
 
@@ -96,16 +100,20 @@ type Server struct {
 	cfg ServerConfig
 	cb  ServerCallbacks
 
-	mu       sync.RWMutex
-	tcpLn    net.Listener
-	udpConn  *net.UDPConn
-	udpPort  int
-	active   *clientSession
-	inFlight map[net.Conn]struct{}
-	running  bool
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	stopOnce sync.Once
+	mu        sync.RWMutex
+	tcpLn     net.Listener
+	tcpPort   int
+	udpConn   *net.UDPConn
+	udpPort   int
+	btLn      net.Listener
+	btErr     error
+	discovery *discoveryResponder
+	active    *clientSession
+	inFlight  map[net.Conn]struct{}
+	running   bool
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	stopOnce  sync.Once
 }
 
 // NewServer creates a new VoxRelay full-duplex transport server.
@@ -144,6 +152,9 @@ func NewServer(cfg ServerConfig, cb ServerCallbacks) *Server {
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = def.HandshakeTimeout
 	}
+	if cfg.DiscoveryPort == 0 {
+		cfg.DiscoveryPort = def.DiscoveryPort
+	}
 	return &Server{
 		cfg:      cfg,
 		cb:       cb,
@@ -180,20 +191,55 @@ func (s *Server) Start(ctx context.Context) error {
 	_ = udpConn.SetReadBuffer(256 * 1024)
 	_ = udpConn.SetWriteBuffer(256 * 1024)
 
+	var btLn net.Listener
+	var btErr error
+	if !s.cfg.DisableBluetooth {
+		btLn, btErr = listenBluetoothRFCOMM()
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	s.tcpLn = tcpLn
+	if tcpAddr, ok := tcpLn.Addr().(*net.TCPAddr); ok {
+		s.tcpPort = tcpAddr.Port
+	}
 	s.udpConn = udpConn
 	s.udpPort = udpConn.LocalAddr().(*net.UDPAddr).Port
+	s.btLn = btLn
+	s.btErr = btErr
 	if s.inFlight == nil {
 		s.inFlight = make(map[net.Conn]struct{})
 	}
 	s.cancel = cancel
 	s.running = true
+
+	var disc *discoveryResponder
+	if !s.cfg.DisableDiscovery {
+		discPort := s.cfg.DiscoveryPort
+		if discPort < 0 {
+			discPort = 0
+		}
+		if d, err := startDiscoveryResponder(discPort, s.discoveryInfo); err == nil {
+			disc = d
+			s.discovery = d
+		}
+	}
 	s.mu.Unlock()
 
 	s.wg.Add(2)
 	go s.acceptTCPLoop(runCtx)
 	go s.readUDPLoop(runCtx)
+
+	if btLn != nil {
+		s.wg.Add(1)
+		go s.acceptBTLoop(runCtx, btLn)
+	}
+	if disc != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			disc.serve(runCtx)
+		}()
+	}
 
 	go func() {
 		<-runCtx.Done()
@@ -212,6 +258,10 @@ func (s *Server) Stop() error {
 		cancel := s.cancel
 		tcpLn := s.tcpLn
 		udpConn := s.udpConn
+		btLn := s.btLn
+		s.btLn = nil
+		disc := s.discovery
+		s.discovery = nil
 		active := s.active
 		s.active = nil
 		inFlight := make([]net.Conn, 0, len(s.inFlight))
@@ -240,6 +290,16 @@ func (s *Server) Stop() error {
 				stopErr = err
 			}
 		}
+		if btLn != nil {
+			if err := btLn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && stopErr == nil {
+				stopErr = err
+			}
+		}
+		if disc != nil {
+			if err := disc.close(); err != nil && !errors.Is(err, net.ErrClosed) && stopErr == nil {
+				stopErr = err
+			}
+		}
 		s.wg.Wait()
 	})
 	return stopErr
@@ -265,11 +325,51 @@ func (s *Server) UDPAddr() string {
 	return s.udpConn.LocalAddr().String()
 }
 
+// TCPPort returns the bound TCP port number.
+func (s *Server) TCPPort() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tcpPort
+}
+
 // UDPPort returns the bound UDP port number.
 func (s *Server) UDPPort() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.udpPort
+}
+
+// DiscoveryPort returns the bound UDP discovery responder port, or 0 if discovery is disabled or unavailable.
+func (s *Server) DiscoveryPort() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.discovery == nil {
+		return 0
+	}
+	return s.discovery.port
+}
+
+// BluetoothListening reports whether the Bluetooth Classic RFCOMM listener is currently active.
+func (s *Server) BluetoothListening() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.running && s.btLn != nil
+}
+
+func (s *Server) discoveryInfo() DiscoveryResponse {
+	s.mu.RLock()
+	host := s.cfg.ServerName
+	tcpPort := s.tcpPort
+	udpPort := s.udpPort
+	bt := s.running && s.btLn != nil
+	s.mu.RUnlock()
+	return DiscoveryResponse{
+		Service:   "voxrelay",
+		Hostname:  host,
+		TCPPort:   tcpPort,
+		UDPPort:   udpPort,
+		Bluetooth: bt,
+	}
 }
 
 // ActiveSession returns a snapshot of the currently connected client session, or nil.
@@ -337,6 +437,36 @@ func (s *Server) acceptTCPLoop(ctx context.Context) {
 	}
 }
 
+func (s *Server) acceptBTLoop(ctx context.Context, btLn net.Listener) {
+	defer s.wg.Done()
+	for {
+		conn, err := btLn.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		s.mu.Lock()
+		if !s.running {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		if s.inFlight == nil {
+			s.inFlight = make(map[net.Conn]struct{})
+		}
+		s.inFlight[conn] = struct{}{}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		go s.handleTCPConn(ctx, conn)
+	}
+}
+
+func isReliableStreamTransport(mode string) bool {
+	return mode == protocol.TransportTCP || mode == protocol.TransportBluetooth
+}
+
 func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 	defer s.wg.Done()
 	defer func() {
@@ -368,8 +498,17 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 	}
 
 	transportMode := protocol.TransportUDP
-	if hello.Transport == protocol.TransportTCP {
+	switch hello.Transport {
+	case protocol.TransportTCP:
 		transportMode = protocol.TransportTCP
+	case protocol.TransportWiFiDirect:
+		transportMode = protocol.TransportWiFiDirect
+	case protocol.TransportBluetooth:
+		transportMode = protocol.TransportBluetooth
+	default:
+		if conn.RemoteAddr() != nil && conn.RemoteAddr().Network() == "bt-rfcomm" {
+			transportMode = protocol.TransportBluetooth
+		}
 	}
 	sampleRate := s.cfg.SampleRate
 	if hello.SampleRate > 0 {
@@ -536,8 +675,10 @@ func newClientSession(
 ) *clientSession {
 	ctx, cancel := context.WithCancel(parent)
 
-	// Disable FEC in TCP mode because TCP already provides reliable, in-order delivery.
-	enableFEC := server.cfg.EnableFEC && ack.Transport != protocol.TransportTCP
+	// Disable FEC in reliable stream modes (TCP / Bluetooth RFCOMM) because the transport
+	// already provides reliable, in-order delivery.
+	reliableStream := isReliableStreamTransport(ack.Transport)
+	enableFEC := server.cfg.EnableFEC && !reliableStream
 
 	var dlFEC *protocol.FECEncoder
 	if enableFEC {
@@ -546,7 +687,7 @@ func newClientSession(
 
 	var ulJB *protocol.JitterBuffer
 	var ulWakeCh chan struct{}
-	if ack.Transport != protocol.TransportTCP {
+	if !reliableStream {
 		frameDur := time.Duration(ack.FrameMS) * time.Millisecond
 		if frameDur <= 0 {
 			frameDur = time.Duration(protocol.DefaultFrameMS) * time.Millisecond
@@ -891,7 +1032,7 @@ func (cs *clientSession) transmitAudioLocked(pkt *protocol.AudioPacket) error {
 	peer := cs.peer
 	cs.infoMu.RUnlock()
 
-	if mode == protocol.TransportTCP {
+	if isReliableStreamTransport(mode) {
 		return cs.sw.WriteAudio(pkt)
 	}
 	if peer == nil {

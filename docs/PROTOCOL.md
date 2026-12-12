@@ -4,15 +4,35 @@ VoxRelay is a low-latency, full-duplex audio bridge between an Android mobile de
 
 ## 1. Transport Architecture & Ports
 
-| Channel | Protocol | Default Port | Purpose |
+| Channel | Protocol | Default Port / Service | Purpose |
 | :--- | :--- | :--- | :--- |
-| Control (+ optional TCP Audio) | TCP | `19554` | Session handshake, mute/gain control, bidirectional ping/pong & stats, and multiplexed audio in TCP-only / USB mode |
-| Audio Data + FEC | UDP | `19555` | Low-latency unfragmented audio datagrams and 4+1 XOR FEC parity packets |
+| Control (+ optional stream Audio) | TCP | `19554` | Session handshake, mute/gain control, bidirectional ping/pong & stats, and multiplexed audio in TCP-only / USB mode |
+| Audio Data + FEC | UDP | `19555` | Low-latency unfragmented audio datagrams and 4+1 XOR FEC parity packets (Wi-Fi LAN & Wi-Fi Direct) |
+| LAN Discovery | UDP | `19556` | Lightweight broadcast/unicast server discovery responder (`VOXRELAY_DISCOVER` -> JSON metadata) |
+| Bluetooth Stream | Bluetooth Classic RFCOMM | SDP UUID `7a520001-8c3e-4d9a-b1f2-6e4c8a9b0101` (`"VoxRelay Audio"`) | Reliable stream transport multiplexing `VXRC` control frames and `VXRA` audio frames (Windows host via pure-Go `AF_BTH` / `BTHPROTO_RFCOMM`) |
 
-Two transport modes are supported and negotiated during the `hello` / `hello_ack` handshake:
+Four transport modes are supported and negotiated during the `hello` / `hello_ack` handshake:
 
 1. **UDP Mode (`"transport": "udp"`)** — Default over Wi-Fi / LAN. Control messages travel over TCP (`19554`), while audio and 4+1 XOR FEC packets travel over UDP (`19555`). The desktop server automatically learns the mobile client's UDP 4-tuple (`ip:port`) upon receiving the first valid uplink audio packet or zero-length UDP punch packet carrying the negotiated `session_id`.
-2. **TCP Mode (`"transport": "tcp"`)** — Designed for USB tethering via `adb reverse tcp:19554 tcp:19554` or restrictive networks where UDP is blocked. Both control frames (`VXRC`) and binary audio frames (`VXRA`) are multiplexed on the single TCP connection. XOR FEC encoding and decoding are **disabled** in TCP mode because TCP already guarantees reliable, in-order delivery.
+2. **Wi-Fi Direct Mode (`"transport": "wifi_direct"`)** — Peer-to-peer Wi-Fi Direct link without a router. Uses the exact same TCP (`19554`) control + UDP (`19555`) audio data & 4+1 XOR FEC + adaptive jitter buffer pipeline as UDP mode, while tagging the session transport as `"wifi_direct"`.
+3. **TCP Mode (`"transport": "tcp"`)** — Designed for USB tethering via `adb reverse tcp:19554 tcp:19554` or restrictive networks where UDP is blocked. Both control frames (`VXRC`) and binary audio frames (`VXRA`) are multiplexed on the single TCP connection. XOR FEC encoding and decoding are **disabled** in TCP mode because TCP already guarantees reliable, in-order delivery.
+4. **Bluetooth RFCOMM Mode (`"transport": "bluetooth"`)** — Wireless fallback over Bluetooth Classic RFCOMM when neither Wi-Fi nor USB is available. The Windows desktop server opens an `AF_BTH` / `BTHPROTO_RFCOMM` socket bound to `BT_PORT_ANY` and publishes an SDP service record (`"VoxRelay Audio"`, UUID `7a520001-8c3e-4d9a-b1f2-6e4c8a9b0101`). Both `VXRC` control frames and `VXRA` audio frames are multiplexed on the RFCOMM stream with XOR FEC and jitter buffering **disabled** (identical reliable-stream framing to TCP mode).
+
+### 1.1 LAN UDP Discovery (`UDP 19556`)
+
+To allow Android clients to auto-discover desktop servers on the local subnet without manual IP entry, the desktop server listens on UDP port `19556` (configurable via `ServerConfig.DiscoveryPort`; degrades gracefully if already bound, or disabled via `DisableDiscovery`).
+
+- **Probe (Client -> Broadcast/Unicast `:19556`)**: Any UDP datagram starting with the ASCII prefix `"VOXRELAY_DISCOVER"`.
+- **Response (Server -> Client source IP:port)**: UTF-8 JSON object:
+  ```json
+  {
+    "service": "voxrelay",
+    "hostname": "VoxRelay-Desktop",
+    "tcp_port": 19554,
+    "udp_port": 19555,
+    "bluetooth": true
+  }
+  ```
 
 All multi-byte integer fields in binary headers are **Big-Endian (network byte order)**. Raw PCM16 audio samples inside payloads are **Little-Endian (`PCM16LE`)** to match native Android `AudioRecord`/`AudioTrack` and desktop audio APIs without byte-swapping.
 
@@ -160,7 +180,7 @@ Bit:    7   6   5   4 | 3   2   1   0
 
 ## 4. Forward Error Correction (4+1 XOR FEC)
 
-To recover from isolated Wi-Fi packet drops without retransmission latency, UDP-mode senders emit 1 XOR parity packet for every `G = 4` consecutive audio packets (`25%` overhead, 20 ms group span at 5 ms/frame so parity arrives before the 25 ms default jitter buffer playout deadline). FEC is disabled in TCP mode.
+To recover from isolated Wi-Fi packet drops without retransmission latency, UDP-mode senders emit 1 XOR parity packet for every `G = 4` consecutive audio packets (`25%` overhead, 20 ms group span at 5 ms/frame so parity arrives before the 25 ms default jitter buffer playout deadline). FEC is disabled in reliable stream modes (`"tcp"` and `"bluetooth"`).
 
 ### 4.1 FEC Packet Header
 

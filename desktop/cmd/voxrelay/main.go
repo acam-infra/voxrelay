@@ -108,6 +108,7 @@ func visibleStateChanged(a, b engine.Snapshot) bool {
 		a.DeviceName != b.DeviceName ||
 		a.TransportMode != b.TransportMode ||
 		a.RemoteAddr != b.RemoteAddr ||
+		a.BluetoothReady != b.BluetoothReady ||
 		a.USBConnected != b.USBConnected ||
 		a.USBStatus != b.USBStatus ||
 		a.LoopbackDeviceName != b.LoopbackDeviceName ||
@@ -119,7 +120,7 @@ func visibleStateChanged(a, b engine.Snapshot) bool {
 		a.LastError != b.LastError {
 		return true
 	}
-	if !slices.Equal(a.LocalIPs, b.LocalIPs) {
+	if !slices.Equal(a.LocalIPs, b.LocalIPs) || !slices.Equal(a.WiFiDirectIPs, b.WiFiDirectIPs) {
 		return true
 	}
 	if math.Round(a.MicGainDB*10) != math.Round(b.MicGainDB*10) ||
@@ -202,10 +203,13 @@ func (m *model) runAction(busy *bool, fn func()) {
 func (m *model) page() {
 	ui.Scroll().Fill().Children(func() {
 		ui.Column().FillWidth().Pad(20).Gap(12).Children(func() {
-			// Title & Status
+			// Title & Connection Status
 			ui.Text("VoxRelay").FontSize(20).Bold()
 			ui.Text(m.statusLine())
-			ui.Text(m.networkLine())
+			ui.Text("Connection Modes").FontSize(14).Bold()
+			ui.Text(m.lanLine())
+			ui.Text(m.wifiDirectLine())
+			ui.Text(m.bluetoothLine())
 			ui.Text(fmt.Sprintf("USB ADB: %s", m.snap.USBStatus))
 
 			// Primary action buttons
@@ -433,12 +437,40 @@ func (m *model) statusLine() string {
 	return fmt.Sprintf("Status: Connected to %s (%s)", name, strings.ToUpper(m.snap.TransportMode))
 }
 
-func (m *model) networkLine() string {
-	ipStr := "127.0.0.1"
+func (m *model) lanLine() string {
+	addrs := []string{fmt.Sprintf("127.0.0.1:%d", m.snap.TCPPort)}
 	if len(m.snap.LocalIPs) > 0 {
-		ipStr = strings.Join(m.snap.LocalIPs, ", ")
+		addrs = make([]string, len(m.snap.LocalIPs))
+		for i, ip := range m.snap.LocalIPs {
+			addrs[i] = fmt.Sprintf("%s:%d", ip, m.snap.TCPPort)
+		}
 	}
-	return fmt.Sprintf("LAN: %s | TCP :%d / UDP :%d", ipStr, m.snap.TCPPort, m.snap.UDPPort)
+	disc := "UDP 19556 auto-discovery standby"
+	if m.snap.Running {
+		disc = "UDP 19556 auto-discovery active"
+	}
+	return fmt.Sprintf("Wi-Fi LAN: %s (%s)", strings.Join(addrs, ", "), disc)
+}
+
+func (m *model) wifiDirectLine() string {
+	if len(m.snap.WiFiDirectIPs) > 0 {
+		addrs := make([]string, len(m.snap.WiFiDirectIPs))
+		for i, ip := range m.snap.WiFiDirectIPs {
+			addrs[i] = fmt.Sprintf("%s:%d", ip, m.snap.TCPPort)
+		}
+		return fmt.Sprintf("Wi-Fi Direct / Hotspot: %s", strings.Join(addrs, ", "))
+	}
+	return "Wi-Fi Direct / Hotspot: Not detected (enable Windows Mobile Hotspot / P2P)"
+}
+
+func (m *model) bluetoothLine() string {
+	if !m.snap.Running {
+		return "Bluetooth RFCOMM: Stopped"
+	}
+	if m.snap.BluetoothReady {
+		return "Bluetooth: Listening (RFCOMM)"
+	}
+	return "Bluetooth: Unavailable (RFCOMM)"
 }
 
 func formatRMSValue(rms float64) string {

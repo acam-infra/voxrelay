@@ -16,6 +16,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,17 +32,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -48,6 +57,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -64,6 +74,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,11 +88,17 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import tech.acam.voxrelay.protocol.WireConstants
 import tech.acam.voxrelay.service.ConnectionMode
 import tech.acam.voxrelay.service.ConnectionStatus
 import tech.acam.voxrelay.service.RelayUiState
 import tech.acam.voxrelay.service.VoxRelayService
+import tech.acam.voxrelay.transport.BluetoothHelper
+import tech.acam.voxrelay.transport.DiscoveredServer
+import tech.acam.voxrelay.transport.PairedBluetoothDevice
+import tech.acam.voxrelay.transport.WifiDirectHelper
+import tech.acam.voxrelay.transport.discoverServersOnLan
 import kotlin.math.log10
 import kotlin.math.roundToInt
 
@@ -114,12 +131,30 @@ private fun VoxRelayTheme(content: @Composable () -> Unit) {
 @Composable
 private fun VoxRelayDashboard() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     // Collect ONLY low-frequency control/connection state here; 20 Hz telemetry is isolated in leaf composables.
     val state by VoxRelayService.uiState.collectAsStateWithLifecycle()
 
     var wifiHostInput by remember { mutableStateOf(state.wifiHost.ifBlank { "192.168.1.100" }) }
+    var wifiDirectHostInput by remember { mutableStateOf(state.wifiDirectHost.ifBlank { "192.168.49.1" }) }
     var portInput by remember { mutableStateOf(state.tcpPort.toString()) }
     var pendingConnectAfterPermission by remember { mutableStateOf(false) }
+
+    var isScanningLan by remember { mutableStateOf(false) }
+    var discoveredServers by remember { mutableStateOf<List<DiscoveredServer>>(emptyList()) }
+    var scanStatusText by remember { mutableStateOf<String?>(null) }
+
+    var hasBtConnectPermission by remember { mutableStateOf(BluetoothHelper.hasConnectPermission(context)) }
+    var pairedBtDevices by remember {
+        mutableStateOf(
+            if (BluetoothHelper.hasConnectPermission(context)) {
+                BluetoothHelper.listPairedDevices(context)
+            } else {
+                emptyList()
+            }
+        )
+    }
+    var pendingBtConnectAfterPermission by remember { mutableStateOf(false) }
 
     fun checkAudioPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -130,16 +165,47 @@ private fun VoxRelayDashboard() {
 
     var hasAudioPermission by remember { mutableStateOf(checkAudioPermission()) }
 
-    fun triggerConnect() {
-        val host = if (state.mode == ConnectionMode.USB_TCP) {
-            "127.0.0.1"
+    fun refreshPairedBluetoothDevices() {
+        val granted = BluetoothHelper.hasConnectPermission(context)
+        hasBtConnectPermission = granted
+        pairedBtDevices = if (granted) {
+            BluetoothHelper.listPairedDevices(context)
         } else {
-            wifiHostInput.trim().ifBlank { "192.168.1.100" }
+            emptyList()
         }
+    }
+
+    fun triggerConnect() {
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535)
             ?: WireConstants.DEFAULT_TCP_PORT
-        VoxRelayService.setError(null)
-        VoxRelayService.connect(context, state.mode, host, port)
+        when (state.mode) {
+            ConnectionMode.USB_TCP -> {
+                VoxRelayService.setError(null)
+                VoxRelayService.connect(context, ConnectionMode.USB_TCP, "127.0.0.1", port)
+            }
+
+            ConnectionMode.WIFI_UDP -> {
+                val host = wifiHostInput.trim().ifBlank { "192.168.1.100" }
+                VoxRelayService.setError(null)
+                VoxRelayService.connect(context, ConnectionMode.WIFI_UDP, host, port)
+            }
+
+            ConnectionMode.WIFI_DIRECT -> {
+                val host = wifiDirectHostInput.trim().ifBlank { "192.168.49.1" }
+                VoxRelayService.setError(null)
+                VoxRelayService.connect(context, ConnectionMode.WIFI_DIRECT, host, port)
+            }
+
+            ConnectionMode.BLUETOOTH -> {
+                val addr = state.bluetoothDeviceAddress.trim()
+                if (addr.isEmpty()) {
+                    VoxRelayService.setError("Select a paired Bluetooth PC before connecting.")
+                    return
+                }
+                VoxRelayService.setError(null)
+                VoxRelayService.connect(context, ConnectionMode.BLUETOOTH, addr, port)
+            }
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -164,13 +230,82 @@ private fun VoxRelayDashboard() {
         }
     }
 
-    // Refresh RECORD_AUDIO permission state whenever the activity resumes (e.g. after Settings).
+    val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        refreshPairedBluetoothDevices()
+        if (pendingBtConnectAfterPermission) {
+            pendingBtConnectAfterPermission = false
+            if (hasBtConnectPermission) {
+                triggerConnect()
+            } else {
+                VoxRelayService.setError("Bluetooth permission (BLUETOOTH_CONNECT) is required for Bluetooth mode.")
+            }
+        }
+    }
+
+    fun requestBluetoothPermissions(connectAfter: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            pendingBtConnectAfterPermission = connectAfter
+            bluetoothPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_SCAN
+                )
+            )
+        } else {
+            refreshPairedBluetoothDevices()
+            if (connectAfter) triggerConnect()
+        }
+    }
+
+    fun startLanAndP2pScan() {
+        if (isScanningLan) return
+        scope.launch {
+            isScanningLan = true
+            scanStatusText = "Scanning LAN & Wi-Fi Direct..."
+            try {
+                val groupOwnerIp = WifiDirectHelper.queryGroupOwnerIp(context)
+                if (state.mode == ConnectionMode.WIFI_DIRECT && WifiDirectHelper.hasWifiDirectPermission(context)) {
+                    WifiDirectHelper.triggerDiscoverPeers(context)
+                }
+                val extraTargets = if (!groupOwnerIp.isNullOrBlank()) listOf(groupOwnerIp) else emptyList()
+                val results = discoverServersOnLan(timeoutMs = 1200L, extraTargets = extraTargets)
+                discoveredServers = results
+
+                if (results.isNotEmpty()) {
+                    scanStatusText = "Found ${results.size} PC${if (results.size == 1) "" else "s"} — tap to fill."
+                } else if (!groupOwnerIp.isNullOrBlank() && state.mode == ConnectionMode.WIFI_DIRECT) {
+                    wifiDirectHostInput = groupOwnerIp
+                    VoxRelayService.setWifiDirectHost(groupOwnerIp)
+                    scanStatusText = "Wi-Fi Direct Group Owner detected: $groupOwnerIp"
+                } else {
+                    scanStatusText = "No VoxRelay PC found. Make sure VoxRelay Desktop is running."
+                }
+            } finally {
+                isScanningLan = false
+            }
+        }
+    }
+
+    // Refresh RECORD_AUDIO & Bluetooth permission states whenever the activity resumes.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         val granted = checkAudioPermission()
         if (granted && !hasAudioPermission) {
             VoxRelayService.onAudioPermissionGranted()
         }
         hasAudioPermission = granted
+        refreshPairedBluetoothDevices()
+    }
+
+    LaunchedEffect(state.mode) {
+        if (state.mode == ConnectionMode.BLUETOOTH) {
+            if (BluetoothHelper.hasConnectPermission(context)) {
+                refreshPairedBluetoothDevices()
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                requestBluetoothPermissions(connectAfter = false)
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -241,14 +376,25 @@ private fun VoxRelayDashboard() {
             ConnectionCard(
                 state = state,
                 wifiHostInput = wifiHostInput,
+                wifiDirectHostInput = wifiDirectHostInput,
                 portInput = portInput,
                 enabled = !isActive,
+                isScanningLan = isScanningLan,
+                discoveredServers = discoveredServers,
+                scanStatusText = scanStatusText,
+                hasBtConnectPermission = hasBtConnectPermission,
+                pairedBtDevices = pairedBtDevices,
                 onModeSelected = { mode ->
+                    VoxRelayService.setError(null)
                     VoxRelayService.setMode(mode)
                 },
-                onHostChanged = {
+                onWifiHostChanged = {
                     wifiHostInput = it
                     VoxRelayService.setWifiHost(it)
+                },
+                onWifiDirectHostChanged = {
+                    wifiDirectHostInput = it
+                    VoxRelayService.setWifiDirectHost(it)
                 },
                 onPortChanged = {
                     portInput = it.filter { ch -> ch.isDigit() }.take(5)
@@ -257,10 +403,37 @@ private fun VoxRelayDashboard() {
                         VoxRelayService.setPort(parsed)
                     }
                 },
+                onScanLanClick = { startLanAndP2pScan() },
+                onServerSelected = { server ->
+                    if (state.mode == ConnectionMode.WIFI_DIRECT) {
+                        wifiDirectHostInput = server.host
+                        VoxRelayService.setWifiDirectHost(server.host)
+                    } else {
+                        wifiHostInput = server.host
+                        VoxRelayService.setWifiHost(server.host)
+                    }
+                    portInput = server.tcpPort.toString()
+                    VoxRelayService.setPort(server.tcpPort)
+                    VoxRelayService.setError(null)
+                },
+                onRefreshBluetoothClick = {
+                    if (BluetoothHelper.hasConnectPermission(context)) {
+                        refreshPairedBluetoothDevices()
+                    } else {
+                        requestBluetoothPermissions(connectAfter = false)
+                    }
+                },
+                onBluetoothDeviceSelected = { device ->
+                    VoxRelayService.setBluetoothDevice(device.address, device.name)
+                    VoxRelayService.setError(null)
+                },
                 onConnectClick = {
                     if (isActive) {
                         pendingConnectAfterPermission = false
+                        pendingBtConnectAfterPermission = false
                         VoxRelayService.disconnect(context)
+                    } else if (state.mode == ConnectionMode.BLUETOOTH && !BluetoothHelper.hasConnectPermission(context)) {
+                        requestBluetoothPermissions(connectAfter = true)
                     } else if (state.micEnabled && !hasAudioPermission) {
                         pendingConnectAfterPermission = true
                         val perms = buildList {
@@ -367,15 +540,27 @@ private fun PermissionWarningCard(onRequest: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConnectionCard(
     state: RelayUiState,
     wifiHostInput: String,
+    wifiDirectHostInput: String,
     portInput: String,
     enabled: Boolean,
+    isScanningLan: Boolean,
+    discoveredServers: List<DiscoveredServer>,
+    scanStatusText: String?,
+    hasBtConnectPermission: Boolean,
+    pairedBtDevices: List<PairedBluetoothDevice>,
     onModeSelected: (ConnectionMode) -> Unit,
-    onHostChanged: (String) -> Unit,
+    onWifiHostChanged: (String) -> Unit,
+    onWifiDirectHostChanged: (String) -> Unit,
     onPortChanged: (String) -> Unit,
+    onScanLanClick: () -> Unit,
+    onServerSelected: (DiscoveredServer) -> Unit,
+    onRefreshBluetoothClick: () -> Unit,
+    onBluetoothDeviceSelected: (PairedBluetoothDevice) -> Unit,
     onConnectClick: () -> Unit
 ) {
     val isActive = state.status != ConnectionStatus.DISCONNECTED
@@ -391,12 +576,16 @@ private fun ConnectionCard(
                 fontWeight = FontWeight.SemiBold
             )
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // 4 compact transport mode chips: Wi-Fi, Wi-Fi Direct, Bluetooth, USB.
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 FilterChip(
                     selected = state.mode == ConnectionMode.WIFI_UDP,
                     onClick = { if (enabled) onModeSelected(ConnectionMode.WIFI_UDP) },
                     enabled = enabled,
-                    label = { Text("Wi-Fi (UDP)") },
+                    label = { Text("Wi-Fi") },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Rounded.Wifi,
@@ -406,10 +595,36 @@ private fun ConnectionCard(
                     }
                 )
                 FilterChip(
+                    selected = state.mode == ConnectionMode.WIFI_DIRECT,
+                    onClick = { if (enabled) onModeSelected(ConnectionMode.WIFI_DIRECT) },
+                    enabled = enabled,
+                    label = { Text("Wi-Fi Direct") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.WifiTethering,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                )
+                FilterChip(
+                    selected = state.mode == ConnectionMode.BLUETOOTH,
+                    onClick = { if (enabled) onModeSelected(ConnectionMode.BLUETOOTH) },
+                    enabled = enabled,
+                    label = { Text("Bluetooth") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Bluetooth,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                )
+                FilterChip(
                     selected = state.mode == ConnectionMode.USB_TCP,
                     onClick = { if (enabled) onModeSelected(ConnectionMode.USB_TCP) },
                     enabled = enabled,
-                    label = { Text("USB (adb reverse)") },
+                    label = { Text("USB") },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Rounded.Usb,
@@ -420,32 +635,189 @@ private fun ConnectionCard(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = if (state.mode == ConnectionMode.USB_TCP) "127.0.0.1" else wifiHostInput,
-                    onValueChange = onHostChanged,
-                    enabled = enabled && state.mode == ConnectionMode.WIFI_UDP,
-                    label = { Text("PC Host / IP") },
-                    singleLine = true,
-                    modifier = Modifier.weight(2f)
-                )
-                OutlinedTextField(
-                    value = portInput,
-                    onValueChange = onPortChanged,
-                    enabled = enabled,
-                    label = { Text("Port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            when (state.mode) {
+                ConnectionMode.WIFI_UDP, ConnectionMode.WIFI_DIRECT -> {
+                    val isDirect = state.mode == ConnectionMode.WIFI_DIRECT
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = if (isDirect) wifiDirectHostInput else wifiHostInput,
+                            onValueChange = if (isDirect) onWifiDirectHostChanged else onWifiHostChanged,
+                            enabled = enabled,
+                            label = { Text(if (isDirect) "P2P / Hotspot IP" else "PC Host / IP") },
+                            singleLine = true,
+                            modifier = Modifier.weight(2f)
+                        )
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = onPortChanged,
+                            enabled = enabled,
+                            label = { Text("Port") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
 
-            if (state.mode == ConnectionMode.USB_TCP) {
-                Text(
-                    text = "Run on PC: adb reverse tcp:${portInput.ifBlank { "19554" }} tcp:${portInput.ifBlank { "19554" }}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onScanLanClick,
+                            enabled = enabled && !isScanningLan
+                        ) {
+                            if (isScanningLan) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Scanning...")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Scan PC")
+                            }
+                        }
+
+                        if (!scanStatusText.isNullOrBlank()) {
+                            Text(
+                                text = scanStatusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    if (discoveredServers.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            discoveredServers.forEach { server ->
+                                AssistChip(
+                                    onClick = { if (enabled) onServerSelected(server) },
+                                    enabled = enabled,
+                                    label = { Text("${server.hostname} (${server.host})") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Computer,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (isDirect) {
+                        Text(
+                            text = "Connect via Wi-Fi Direct or Windows Mobile Hotspot (192.168.49.1 / 192.168.137.1), then tap Scan PC.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                ConnectionMode.BLUETOOTH -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRefreshBluetoothClick,
+                            enabled = enabled
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (hasBtConnectPermission) "Refresh Paired PCs" else "Grant Bluetooth Access"
+                            )
+                        }
+                    }
+
+                    if (!hasBtConnectPermission) {
+                        Text(
+                            text = "Bluetooth permission is needed to list paired PCs and connect via RFCOMM.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (pairedBtDevices.isEmpty()) {
+                        Text(
+                            text = "No paired Bluetooth devices found. Pair your PC in Android Bluetooth Settings, then tap Refresh Paired PCs.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            pairedBtDevices.forEach { device ->
+                                val selected = state.bluetoothDeviceAddress.equals(device.address, ignoreCase = true)
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { if (enabled) onBluetoothDeviceSelected(device) },
+                                    enabled = enabled,
+                                    label = { Text(device.name) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Bluetooth,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Bluetooth Classic RFCOMM \u2022 48 kHz Mono Speaker + Mono Mic (no Wi-Fi required).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                ConnectionMode.USB_TCP -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = "127.0.0.1",
+                            onValueChange = {},
+                            enabled = false,
+                            label = { Text("PC Host / IP") },
+                            singleLine = true,
+                            modifier = Modifier.weight(2f)
+                        )
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = onPortChanged,
+                            enabled = enabled,
+                            label = { Text("Port") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Text(
+                        text = "Run on PC: adb reverse tcp:${portInput.ifBlank { "19554" }} tcp:${portInput.ifBlank { "19554" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             Button(
@@ -586,7 +958,11 @@ private fun AudioRoutingCard(state: RelayUiState) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "48 kHz Stereo \u2022 Volume ${(state.speakerVolume * 100f).roundToInt()}%",
+                                text = if (state.mode == ConnectionMode.BLUETOOTH) {
+                                    "48 kHz Mono \u2022 Volume ${(state.speakerVolume * 100f).roundToInt()}%"
+                                } else {
+                                    "48 kHz Stereo \u2022 Volume ${(state.speakerVolume * 100f).roundToInt()}%"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

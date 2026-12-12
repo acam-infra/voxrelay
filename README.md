@@ -38,7 +38,7 @@ voxrelay/
 **前置条件**：
 - Windows 10/11，已安装 Go 1.26+
 - 已安装虚拟麦克风驱动（推荐 **Steam Streaming Microphone** 或 **VB-Cable**）
-- 局域网 Wi-Fi 模式下放行防火墙端口：`TCP 19554`、`UDP 19555`
+- 局域网 Wi-Fi 模式下放行防火墙端口：`TCP 19554`、`UDP 19555`、`UDP 19556`（局域网自动发现）
 
 **构建与运行**：
 
@@ -70,7 +70,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 **连接方式**：
-- **Wi-Fi UDP 模式（默认）**：在 App 中填写桌面端局域网 IP（端口 `19554`），保持 `UDP` 传输即可自动完成握手与 UDP 打洞。
+- **Wi-Fi 局域网自动发现 / UDP 模式（默认）**：桌面端监听 `UDP 19556` 自动响应 `VOXRELAY_DISCOVER` 局域网探测（返回主机名、`tcp_port`、`udp_port` 与蓝牙可用状态）；也可手动填写桌面端 IP（端口 `19554`），保持 `UDP` 传输自动完成握手与 UDP 打洞。
+- **Wi-Fi Direct 模式（`wifi_direct`）**：无路由器场景下点对点直连，沿用 `TCP 19554` 控制面 + `UDP 19555` 音频/4+1 XOR FEC 低延迟通路。
+- **蓝牙 Classic RFCOMM 模式（`bluetooth`）**：Windows 桌面端通过纯 Go Win32 `ws2_32.dll`（`AF_BTH` / `BTHPROTO_RFCOMM`）发布 SDP 服务 `"VoxRelay Audio"`（UUID `7a520001-8c3e-4d9a-b1f2-6e4c8a9b0101`），与 TCP 模式共用可靠流多路复用且自动旁路 FEC；若主机无蓝牙适配器则自动降级不影响 TCP/UDP 启动。
 - **USB 模式（`adb reverse`）**：在电脑端执行端口转发后，在 App 中连接 `127.0.0.1:19554` 并选择 `TCP` 模式（自动旁路 FEC）：
 
 ```powershell
@@ -84,7 +86,9 @@ VoxRelay Wire Protocol v1 在桌面端与 Android 端保持逐字节一致，完
 | 通道 | 协议 / 默认端口 | 帧标识与用途 |
 | :--- | :--- | :--- |
 | 控制面（及 USB/TCP 音频） | `TCP 19554` | `VXRC`（JSON 控制信封：`hello` / `hello_ack` / `control` / `ping` / `pong` / `stats`）与可选 `VXRA` 复用（TCP 模式旁路 FEC） |
-| 音频数据与 FEC | `UDP 19555` | `VXRA`（24 字节 Big-Endian 帧头 + `PCM16LE` 负载或 4+1 XOR FEC 校验块，20 ms 跨度） |
+| 音频数据与 FEC | `UDP 19555` | `VXRA`（24 字节 Big-Endian 帧头 + `PCM16LE` 负载或 4+1 XOR FEC 校验块，20 ms 跨度；用于 `udp` / `wifi_direct`） |
+| 局域网自动发现 | `UDP 19556` | `VOXRELAY_DISCOVER` 探测响应（JSON：`service` / `hostname` / `tcp_port` / `udp_port` / `bluetooth`） |
+| 蓝牙可靠音频流 | Bluetooth RFCOMM (`7a520001-8c3e-4d9a-b1f2-6e4c8a9b0101`) | SDP `"VoxRelay Audio"`，`VXRC` + `VXRA` 可靠流复用（自动旁路 FEC，Windows 纯 Go `AF_BTH`） |
 
 - **心跳与遥测**：服务端每 `500 ms` 发送 `ping` 计算 RTT（`4 s` 无 `pong` 自动断开，TCP 写入 `2 s` 超时），每 `1 s` 推送 `stats`（RTT、上下行丢包率、抖动与 RMS 电平）。
 - **自适应抖动缓冲**：基于 RFC 3550 抖动估计动态收敛于 `20–60 ms`（初始 `25 ms`），与 4+1 XOR FEC 解码器联动补包，空闲时自动休眠零唤醒。
