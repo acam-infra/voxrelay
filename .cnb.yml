@@ -15,13 +15,13 @@ main:
             go version
         - name: go-tidy-and-test
           script: |
-            set -euo pipefail
+            set -e
             cd desktop
             go mod tidy
             go test -v ./internal/protocol/... ./internal/transport/... ./internal/audio/...
         - name: build-windows-binaries
           script: |
-            set -euo pipefail
+            set -e
             cd desktop
             mkdir -p ../dist
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../dist/voxrelay.exe ./cmd/voxrelay
@@ -41,7 +41,7 @@ main:
       stages:
         - name: install-android-sdk-and-gradle
           script: |
-            set -euo pipefail
+            set -e
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends curl unzip git ca-certificates
             mkdir -p /opt/android-sdk/cmdline-tools
@@ -59,7 +59,7 @@ main:
             gradle --version
         - name: test-and-build-apk
           script: |
-            set -euo pipefail
+            set -e
             cd android
             gradle --no-daemon testDebugUnitTest assembleDebug
             ls -lh app/build/outputs/apk/debug/
