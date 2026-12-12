@@ -409,7 +409,7 @@ class VoxRelayService : Service() {
         }
 
         try {
-            while (wantConnected.get() && isActive) {
+            while (wantConnected.get() && serviceScope.isActive) {
                 val frame = mux.readFrame() ?: throw IOException("Server closed TCP stream")
                 when (frame) {
                     is TcpFrame.Control -> handleControlFrame(frame.frame)
