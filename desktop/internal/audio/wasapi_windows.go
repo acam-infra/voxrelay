@@ -34,13 +34,23 @@ const (
 	// VT_LPWSTR constant for PROPVARIANT fallback cleanup.
 	vtLPWSTR = 31
 
-	// Exit stream loops after this many consecutive COM errors (~100 ms at 2 ms tick).
+	// Exit stream loops after this many consecutive COM errors.
 	maxConsecutiveCOMErrors = 50
+
+	// Win32 WaitForMultipleObjects return codes and safety timeout.
+	winWaitObject0     = 0x00000000
+	winWaitTimeout     = 0x00000102
+	winWaitFailed      = 0xFFFFFFFF
+	eventWaitTimeoutMS = 50
 )
 
 var (
-	ole32DLL             = syscall.NewLazyDLL("ole32.dll")
-	procPropVariantClear = ole32DLL.NewProc("PropVariantClear")
+	ole32DLL                   = syscall.NewLazyDLL("ole32.dll")
+	procPropVariantClear       = ole32DLL.NewProc("PropVariantClear")
+	kernel32DLL                = syscall.NewLazyDLL("kernel32.dll")
+	procCreateEventW           = kernel32DLL.NewProc("CreateEventW")
+	procSetEvent               = kernel32DLL.NewProc("SetEvent")
+	procWaitForMultipleObjects = kernel32DLL.NewProc("WaitForMultipleObjects")
 
 	ksSubformatPCM = ole.GUID{
 		Data1: 0x00000001,
@@ -55,6 +65,56 @@ var (
 		Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71},
 	}
 )
+
+func createWin32Event(manualReset bool) (uintptr, error) {
+	var mr uintptr
+	if manualReset {
+		mr = 1
+	}
+	h, _, err := procCreateEventW.Call(0, mr, 0, 0)
+	if h == 0 {
+		return 0, fmt.Errorf("CreateEventW failed: %w", err)
+	}
+	return h, nil
+}
+
+func setWin32Event(h uintptr) {
+	if h != 0 {
+		_, _, _ = procSetEvent.Call(h)
+	}
+}
+
+func closeWin32Handle(h uintptr) {
+	if h != 0 {
+		_ = syscall.CloseHandle(syscall.Handle(h))
+	}
+}
+
+func waitForAudioOrStop(audioEvent, stopEvent uintptr, timeoutMS uint32) uint32 {
+	handles := [2]uintptr{audioEvent, stopEvent}
+	r, _, _ := procWaitForMultipleObjects.Call(
+		2,
+		uintptr(unsafe.Pointer(&handles[0])),
+		0, // bWaitAll = FALSE
+		uintptr(timeoutMS),
+	)
+	return uint32(r)
+}
+
+func fallbackTickerDuration(defaultPeriod wca.REFERENCE_TIME) time.Duration {
+	if defaultPeriod > 0 {
+		// Poll at half the device period, clamped to [5 ms, 10 ms].
+		half := time.Duration(defaultPeriod) * 100 * time.Nanosecond / 2
+		if half < 5*time.Millisecond {
+			return 5 * time.Millisecond
+		}
+		if half > 10*time.Millisecond {
+			return 10 * time.Millisecond
+		}
+		return half
+	}
+	return 5 * time.Millisecond
+}
 
 // WASAPIEngine implements AudioEngine using pure-Go Windows Core Audio (WASAPI)
 // via github.com/moutend/go-wca and github.com/go-ole/go-ole (zero CGO).
@@ -451,7 +511,11 @@ func (e *WASAPIEngine) runLoopbackLoop(
 		initErrCh <- fmt.Errorf("wasapi loopback: Activate(IAudioClient): %w", err)
 		return
 	}
-	defer ac.Release()
+	defer func() {
+		if ac != nil {
+			ac.Release()
+		}
+	}()
 
 	var wfx *wca.WAVEFORMATEX
 	if err := ac.GetMixFormat(&wfx); err != nil {
@@ -473,16 +537,60 @@ func (e *WASAPIEngine) runLoopbackLoop(
 		bufDur = defaultPeriod
 	}
 
+	// Prefer event-driven loopback (zero busy-polling); fall back to device-period
+	// ticker only if the audio driver rejects AUDCLNT_STREAMFLAGS_EVENTCALLBACK.
+	eventDriven := false
+	var audioEvent uintptr
+	var stopEvent uintptr
+
 	if err := ac.Initialize(
 		wca.AUDCLNT_SHAREMODE_SHARED,
-		wca.AUDCLNT_STREAMFLAGS_LOOPBACK,
+		wca.AUDCLNT_STREAMFLAGS_LOOPBACK|wca.AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
 		bufDur,
 		0,
 		wfx,
 		nil,
-	); err != nil {
-		initErrCh <- fmt.Errorf("wasapi loopback: Initialize: %w", err)
-		return
+	); err == nil {
+		ev, evErr := createWin32Event(false)
+		if evErr != nil {
+			initErrCh <- fmt.Errorf("wasapi loopback: %w", evErr)
+			return
+		}
+		audioEvent = ev
+		defer closeWin32Handle(audioEvent)
+
+		sev, sevErr := createWin32Event(true)
+		if sevErr != nil {
+			initErrCh <- fmt.Errorf("wasapi loopback: %w", sevErr)
+			return
+		}
+		stopEvent = sev
+		defer closeWin32Handle(stopEvent)
+
+		if setErr := ac.SetEventHandle(audioEvent); setErr != nil {
+			initErrCh <- fmt.Errorf("wasapi loopback: SetEventHandle: %w", setErr)
+			return
+		}
+		eventDriven = true
+	} else {
+		// Re-activate IAudioClient cleanly before non-event Initialize fallback.
+		ac.Release()
+		ac = nil
+		if actErr := mmd.Activate(wca.IID_IAudioClient, wca.CLSCTX_ALL, nil, &ac); actErr != nil {
+			initErrCh <- fmt.Errorf("wasapi loopback: Activate(IAudioClient) fallback: %w", actErr)
+			return
+		}
+		if fbErr := ac.Initialize(
+			wca.AUDCLNT_SHAREMODE_SHARED,
+			wca.AUDCLNT_STREAMFLAGS_LOOPBACK,
+			bufDur,
+			0,
+			wfx,
+			nil,
+		); fbErr != nil {
+			initErrCh <- fmt.Errorf("wasapi loopback: Initialize: %w", fbErr)
+			return
+		}
 	}
 
 	var acc *wca.IAudioCaptureClient
@@ -497,6 +605,25 @@ func (e *WASAPIEngine) runLoopbackLoop(
 		return
 	}
 	defer ac.Stop()
+
+	if eventDriven {
+		// Signal stopEvent when stopCh closes; registered after closeWin32Handle(stopEvent)
+		// so LIFO defers guarantee this watcher exits before stopEvent is closed.
+		watchDone := make(chan struct{})
+		watchExit := make(chan struct{})
+		go func() {
+			defer close(watchExit)
+			select {
+			case <-stopCh:
+				setWin32Event(stopEvent)
+			case <-watchDone:
+			}
+		}()
+		defer func() {
+			close(watchDone)
+			<-watchExit
+		}()
+	}
 
 	srcChannels := int(wfx.NChannels)
 	srcRate := int(wfx.NSamplesPerSec)
@@ -521,95 +648,137 @@ func (e *WASAPIEngine) runLoopbackLoop(
 
 	initErrCh <- nil
 
-	ticker := time.NewTicker(2 * time.Millisecond)
+	lastPacketTime := time.Now()
+	consecErrs := 0
+
+	drainPackets := func() bool {
+		hadPacket := false
+		for {
+			var nextFrames uint32
+			if err := acc.GetNextPacketSize(&nextFrames); err != nil {
+				consecErrs++
+				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+					return false
+				}
+				break
+			}
+			// Do not reset consecErrs on probe-only GetNextPacketSize; only reset
+			// once GetBuffer + ReleaseBuffer succeed.
+			if nextFrames == 0 {
+				break
+			}
+
+			var data *byte
+			var availFrames uint32
+			var flags uint32
+			var devPos, qpcPos uint64
+			if err := acc.GetBuffer(&data, &availFrames, &flags, &devPos, &qpcPos); err != nil {
+				consecErrs++
+				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+					return false
+				}
+				break
+			}
+
+			nSamples := int(availFrames) * srcChannels
+			if nSamples > 0 {
+				if cap(f32Scratch) < nSamples {
+					f32Scratch = make([]float32, nSamples)
+				} else {
+					f32Scratch = f32Scratch[:nSamples]
+				}
+				if (flags&wca.AUDCLNT_BUFFERFLAGS_SILENT) != 0 || e.spkMuted.Load() || data == nil {
+					clear(f32Scratch)
+				} else {
+					rawBytes := unsafe.Slice(data, int(availFrames)*blockAlign)
+					decoded := DecodeSamplesToF32Into(rawBytes, int(availFrames), srcChannels, sampleFmt, f32Scratch)
+					f32Scratch = f32Scratch[:decoded]
+				}
+			} else {
+				f32Scratch = f32Scratch[:0]
+			}
+
+			if err := acc.ReleaseBuffer(availFrames); err != nil {
+				consecErrs++
+				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+					return false
+				}
+				break
+			}
+			consecErrs = 0
+			hadPacket = true
+			lastPacketTime = time.Now()
+
+			if len(f32Scratch) == 0 {
+				continue
+			}
+
+			stereoScratch = AdaptChannelsF32Into(f32Scratch, srcChannels, LoopbackChannels, stereoScratch)
+			resampledScratch = resampler.ProcessInto(stereoScratch, resampledScratch)
+			if len(resampledScratch) == 0 {
+				continue
+			}
+
+			e.downlinkRMS.Store(math.Float64bits(ComputeRMSF32(resampledScratch)))
+			accum = append(accum, resampledScratch...)
+
+			for len(accum) >= chunkSamples {
+				F32ToPCM16Into(accum[:chunkSamples], pcmScratch)
+				if onPCM16 != nil && !e.spkMuted.Load() {
+					onPCM16(pcmScratch)
+				}
+				remaining := len(accum) - chunkSamples
+				copy(accum[:remaining], accum[chunkSamples:])
+				accum = accum[:remaining]
+			}
+		}
+
+		if !hadPacket && time.Since(lastPacketTime) >= 50*time.Millisecond {
+			e.downlinkRMS.Store(math.Float64bits(0))
+		}
+		return true
+	}
+
+	if eventDriven {
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+
+			waitRes := waitForAudioOrStop(audioEvent, stopEvent, eventWaitTimeoutMS)
+			switch waitRes {
+			case winWaitObject0 + 1:
+				return
+			case winWaitObject0, winWaitTimeout:
+				if !drainPackets() {
+					return
+				}
+			default:
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				consecErrs++
+				if consecErrs >= maxConsecutiveCOMErrors {
+					return
+				}
+			}
+		}
+	}
+
+	ticker := time.NewTicker(fallbackTickerDuration(defaultPeriod))
 	defer ticker.Stop()
 
-	idleTicks := 0
-	consecErrs := 0
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
-			hadPacket := false
-			for {
-				var nextFrames uint32
-				if err := acc.GetNextPacketSize(&nextFrames); err != nil {
-					consecErrs++
-					if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
-						return
-					}
-					break
-				}
-				consecErrs = 0
-				if nextFrames == 0 {
-					break
-				}
-
-				var data *byte
-				var availFrames uint32
-				var flags uint32
-				var devPos, qpcPos uint64
-				if err := acc.GetBuffer(&data, &availFrames, &flags, &devPos, &qpcPos); err != nil {
-					consecErrs++
-					if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
-						return
-					}
-					break
-				}
-				consecErrs = 0
-				hadPacket = true
-
-				nSamples := int(availFrames) * srcChannels
-				if nSamples > 0 {
-					if cap(f32Scratch) < nSamples {
-						f32Scratch = make([]float32, nSamples)
-					} else {
-						f32Scratch = f32Scratch[:nSamples]
-					}
-					if (flags&wca.AUDCLNT_BUFFERFLAGS_SILENT) != 0 || e.spkMuted.Load() || data == nil {
-						clear(f32Scratch)
-					} else {
-						rawBytes := unsafe.Slice(data, int(availFrames)*blockAlign)
-						decoded := DecodeSamplesToF32Into(rawBytes, int(availFrames), srcChannels, sampleFmt, f32Scratch)
-						f32Scratch = f32Scratch[:decoded]
-					}
-				} else {
-					f32Scratch = f32Scratch[:0]
-				}
-				_ = acc.ReleaseBuffer(availFrames)
-
-				if len(f32Scratch) == 0 {
-					continue
-				}
-
-				stereoScratch = AdaptChannelsF32Into(f32Scratch, srcChannels, LoopbackChannels, stereoScratch)
-				resampledScratch = resampler.ProcessInto(stereoScratch, resampledScratch)
-				if len(resampledScratch) == 0 {
-					continue
-				}
-
-				e.downlinkRMS.Store(math.Float64bits(ComputeRMSF32(resampledScratch)))
-				accum = append(accum, resampledScratch...)
-
-				for len(accum) >= chunkSamples {
-					F32ToPCM16Into(accum[:chunkSamples], pcmScratch)
-					if onPCM16 != nil && !e.spkMuted.Load() {
-						onPCM16(pcmScratch)
-					}
-					remaining := len(accum) - chunkSamples
-					copy(accum[:remaining], accum[chunkSamples:])
-					accum = accum[:remaining]
-				}
-			}
-
-			if !hadPacket {
-				idleTicks++
-				if idleTicks > 25 {
-					e.downlinkRMS.Store(math.Float64bits(0))
-				}
-			} else {
-				idleTicks = 0
+			if !drainPackets() {
+				return
 			}
 		}
 	}
@@ -710,7 +879,11 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 		initErrCh <- fmt.Errorf("wasapi render: Activate(IAudioClient): %w", err)
 		return
 	}
-	defer ac.Release()
+	defer func() {
+		if ac != nil {
+			ac.Release()
+		}
+	}()
 
 	var wfx *wca.WAVEFORMATEX
 	if err := ac.GetMixFormat(&wfx); err != nil {
@@ -732,16 +905,60 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 		bufDur = defaultPeriod
 	}
 
+	// Prefer event-driven render (zero busy-polling); fall back to device-period
+	// ticker only if the audio driver rejects AUDCLNT_STREAMFLAGS_EVENTCALLBACK.
+	eventDriven := false
+	var audioEvent uintptr
+	var stopEvent uintptr
+
 	if err := ac.Initialize(
 		wca.AUDCLNT_SHAREMODE_SHARED,
-		0,
+		wca.AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
 		bufDur,
 		0,
 		wfx,
 		nil,
-	); err != nil {
-		initErrCh <- fmt.Errorf("wasapi render: Initialize: %w", err)
-		return
+	); err == nil {
+		ev, evErr := createWin32Event(false)
+		if evErr != nil {
+			initErrCh <- fmt.Errorf("wasapi render: %w", evErr)
+			return
+		}
+		audioEvent = ev
+		defer closeWin32Handle(audioEvent)
+
+		sev, sevErr := createWin32Event(true)
+		if sevErr != nil {
+			initErrCh <- fmt.Errorf("wasapi render: %w", sevErr)
+			return
+		}
+		stopEvent = sev
+		defer closeWin32Handle(stopEvent)
+
+		if setErr := ac.SetEventHandle(audioEvent); setErr != nil {
+			initErrCh <- fmt.Errorf("wasapi render: SetEventHandle: %w", setErr)
+			return
+		}
+		eventDriven = true
+	} else {
+		// Re-activate IAudioClient cleanly before non-event Initialize fallback.
+		ac.Release()
+		ac = nil
+		if actErr := mmd.Activate(wca.IID_IAudioClient, wca.CLSCTX_ALL, nil, &ac); actErr != nil {
+			initErrCh <- fmt.Errorf("wasapi render: Activate(IAudioClient) fallback: %w", actErr)
+			return
+		}
+		if fbErr := ac.Initialize(
+			wca.AUDCLNT_SHAREMODE_SHARED,
+			0,
+			bufDur,
+			0,
+			wfx,
+			nil,
+		); fbErr != nil {
+			initErrCh <- fmt.Errorf("wasapi render: Initialize: %w", fbErr)
+			return
+		}
 	}
 
 	var bufFrames uint32
@@ -762,6 +979,25 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 		return
 	}
 	defer ac.Stop()
+
+	if eventDriven {
+		// Signal stopEvent when stopCh closes; registered after closeWin32Handle(stopEvent)
+		// so LIFO defers guarantee this watcher exits before stopEvent is closed.
+		watchDone := make(chan struct{})
+		watchExit := make(chan struct{})
+		go func() {
+			defer close(watchExit)
+			select {
+			case <-stopCh:
+				setWin32Event(stopEvent)
+			case <-watchDone:
+			}
+		}()
+		defer func() {
+			close(watchDone)
+			<-watchExit
+		}()
+	}
 
 	dstChannels := int(wfx.NChannels)
 	dstRate := int(wfx.NSamplesPerSec)
@@ -794,98 +1030,138 @@ func (e *WASAPIEngine) runVirtualMicLoop(
 
 	initErrCh <- nil
 
-	ticker := time.NewTicker(2 * time.Millisecond)
+	consecErrs := 0
+
+	renderStep := func() bool {
+		var padding uint32
+		if err := ac.GetCurrentPadding(&padding); err != nil {
+			consecErrs++
+			if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+				return false
+			}
+			return true
+		}
+		// Do not reset consecErrs on probe-only GetCurrentPadding; only reset
+		// once GetBuffer + ReleaseBuffer succeed.
+		if padding >= bufFrames || padding >= targetPadding {
+			return true
+		}
+		needFrames := targetPadding - padding
+		avail := bufFrames - padding
+		if needFrames > avail {
+			needFrames = avail
+		}
+		if needFrames == 0 {
+			return true
+		}
+
+		// Pull enough 48 kHz stereo samples from uplinkRing and resample to dstRate.
+		needStereoSamples := int(needFrames) * 2
+		for len(resampledQueue) < needStereoSamples {
+			n := e.uplinkRing.Read(ringScratch)
+			if n == 0 {
+				break
+			}
+			// Ensure even stereo sample count.
+			n &^= 1
+			if n == 0 {
+				break
+			}
+			if dstRate == TargetSampleRate {
+				resampledQueue = append(resampledQueue, ringScratch[:n]...)
+			} else {
+				rsScratch = resampler.ProcessInto(ringScratch[:n], rsScratch)
+				resampledQueue = append(resampledQueue, rsScratch...)
+			}
+		}
+
+		if cap(stereoOut) < needStereoSamples {
+			stereoOut = make([]float32, needStereoSamples)
+		} else {
+			stereoOut = stereoOut[:needStereoSamples]
+		}
+
+		take := 0
+		if len(resampledQueue) > 0 {
+			take = needStereoSamples
+			if len(resampledQueue) < take {
+				take = len(resampledQueue)
+			}
+			copy(stereoOut[:take], resampledQueue[:take])
+			rem := len(resampledQueue) - take
+			copy(resampledQueue[:rem], resampledQueue[take:])
+			resampledQueue = resampledQueue[:rem]
+		}
+		if take < needStereoSamples {
+			clear(stereoOut[take:])
+		}
+
+		adaptedScratch = AdaptChannelsF32Into(stereoOut, 2, dstChannels, adaptedScratch)
+
+		var data *byte
+		if err := arc.GetBuffer(needFrames, &data); err != nil {
+			consecErrs++
+			if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+				return false
+			}
+			return true
+		}
+		if data == nil {
+			return true
+		}
+		dstBytes := unsafe.Slice(data, int(needFrames)*blockAlign)
+		EncodeF32ToSamples(adaptedScratch, dstBytes, sampleFmt)
+		if err := arc.ReleaseBuffer(needFrames, 0); err != nil {
+			consecErrs++
+			if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
+				return false
+			}
+			return true
+		}
+		consecErrs = 0
+		return true
+	}
+
+	if eventDriven {
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+
+			waitRes := waitForAudioOrStop(audioEvent, stopEvent, eventWaitTimeoutMS)
+			switch waitRes {
+			case winWaitObject0 + 1:
+				return
+			case winWaitObject0, winWaitTimeout:
+				if !renderStep() {
+					return
+				}
+			default:
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				consecErrs++
+				if consecErrs >= maxConsecutiveCOMErrors {
+					return
+				}
+			}
+		}
+	}
+
+	ticker := time.NewTicker(fallbackTickerDuration(defaultPeriod))
 	defer ticker.Stop()
 
-	consecErrs := 0
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
-			var padding uint32
-			if err := ac.GetCurrentPadding(&padding); err != nil {
-				consecErrs++
-				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
-					return
-				}
-				continue
-			}
-			consecErrs = 0
-			if padding >= bufFrames || padding >= targetPadding {
-				continue
-			}
-			needFrames := targetPadding - padding
-			avail := bufFrames - padding
-			if needFrames > avail {
-				needFrames = avail
-			}
-			if needFrames == 0 {
-				continue
-			}
-
-			// Pull enough 48 kHz stereo samples from uplinkRing and resample to dstRate.
-			needStereoSamples := int(needFrames) * 2
-			for len(resampledQueue) < needStereoSamples {
-				n := e.uplinkRing.Read(ringScratch)
-				if n == 0 {
-					break
-				}
-				// Ensure even stereo sample count.
-				n &^= 1
-				if n == 0 {
-					break
-				}
-				if dstRate == TargetSampleRate {
-					resampledQueue = append(resampledQueue, ringScratch[:n]...)
-				} else {
-					rsScratch = resampler.ProcessInto(ringScratch[:n], rsScratch)
-					resampledQueue = append(resampledQueue, rsScratch...)
-				}
-			}
-
-			if cap(stereoOut) < needStereoSamples {
-				stereoOut = make([]float32, needStereoSamples)
-			} else {
-				stereoOut = stereoOut[:needStereoSamples]
-			}
-
-			take := 0
-			if len(resampledQueue) > 0 {
-				take = needStereoSamples
-				if len(resampledQueue) < take {
-					take = len(resampledQueue)
-				}
-				copy(stereoOut[:take], resampledQueue[:take])
-				rem := len(resampledQueue) - take
-				copy(resampledQueue[:rem], resampledQueue[take:])
-				resampledQueue = resampledQueue[:rem]
-			}
-			if take < needStereoSamples {
-				clear(stereoOut[take:])
-			}
-
-			adaptedScratch = AdaptChannelsF32Into(stereoOut, 2, dstChannels, adaptedScratch)
-
-			var data *byte
-			if err := arc.GetBuffer(needFrames, &data); err != nil {
-				consecErrs++
-				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
-					return
-				}
-				continue
-			}
-			if data == nil {
-				continue
-			}
-			consecErrs = 0
-			dstBytes := unsafe.Slice(data, int(needFrames)*blockAlign)
-			EncodeF32ToSamples(adaptedScratch, dstBytes, sampleFmt)
-			if err := arc.ReleaseBuffer(needFrames, 0); err != nil {
-				consecErrs++
-				if isFatalWASAPIError(err) || consecErrs >= maxConsecutiveCOMErrors {
-					return
-				}
+			if !renderStep() {
+				return
 			}
 		}
 	}

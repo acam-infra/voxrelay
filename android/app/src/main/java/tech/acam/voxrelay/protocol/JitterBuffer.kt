@@ -12,13 +12,17 @@ data class JitterStats(
     val lossPct: Double,
     val recoveredFecPackets: Long,
     val totalReceived: Long,
-    val totalLost: Long
-)
+    val lostPackets: Long,
+    val underrunCount: Long
+) {
+    /** Backwards-compatible alias for [lostPackets]. */
+    val totalLost: Long get() = lostPackets
+}
 
 /**
  * Adaptive jitter buffer (20-60 ms) for downlink PC -> Mobile Speaker PCM16LE playback.
- * Supports sequence reordering, 4+1 XOR FEC single-loss recovery, underrun recovery,
- * and smooth fade-out PLC.
+ * Supports sequence reordering, 4+1 XOR FEC single-loss recovery with immediate Complete
+ * parity eviction, underrun recovery, and smooth fade-out PLC.
  */
 class JitterBuffer(
     private val frameMs: Int = WireConstants.DEFAULT_FRAME_MS,
@@ -43,6 +47,9 @@ class JitterBuffer(
     // Pending FEC blocks keyed by baseSeq.
     private val pendingFec = LinkedHashMap<Long, ByteArray>(16)
 
+    internal val pendingFecCount: Int
+        get() = synchronized(lock) { pendingFec.size }
+
     private var initialized: Boolean = false
     private var prebuffering: Boolean = true
     private var nextPlaySeq: Long = 0L
@@ -57,9 +64,10 @@ class JitterBuffer(
     private var lastPacketTsMs: Double = -1.0
     private var jitterEstimateMs: Double = 0.0
 
-    // Telemetry counters.
+    // Telemetry counters (true packet losses kept separate from empty-buffer underruns).
     private var totalReceived: Long = 0L
-    private var totalLost: Long = 0L
+    private var lostPackets: Long = 0L
+    private var underrunCount: Long = 0L
     private var recoveredFecPackets: Long = 0L
 
     fun reset() = synchronized(lock) {
@@ -77,7 +85,8 @@ class JitterBuffer(
         lastPacketTsMs = -1.0
         jitterEstimateMs = 0.0
         totalReceived = 0L
-        totalLost = 0L
+        lostPackets = 0L
+        underrunCount = 0L
         recoveredFecPackets = 0L
         targetFrames = initialFrames
     }
@@ -118,7 +127,7 @@ class JitterBuffer(
             totalReceived++
         }
 
-        // Check if this packet unlocks recovery in any pending FEC block.
+        // Check if this packet unlocks recovery or completes any pending FEC block.
         tryRecoverPendingFecLocked()
 
         // Cap excessive queue growth to bound latency.
@@ -140,9 +149,10 @@ class JitterBuffer(
      * Pops the next PCM16LE frame for AudioTrack playback.
      * Returns PLC fade-out or silence if prebuffering or if the frame is missing.
      *
-     * Only increments [nextPlaySeq] when the expected frame is present OR newer packets exist
-     * in [playoutQueue]. On a true empty-buffer underrun, holds [nextPlaySeq] so resuming
-     * packets are not discarded as late, and re-enters prebuffering after 3 consecutive underruns.
+     * Only increments [nextPlaySeq] and [lostPackets] when newer packets exist ahead in
+     * [playoutQueue]. On a true empty-buffer underrun, increments [underrunCount] (leaving
+     * [lostPackets] unaffected), holds [nextPlaySeq] so resuming packets are not discarded
+     * as late, and re-enters prebuffering after 3 consecutive underruns.
      */
     fun popFrame(): ByteArray = synchronized(lock) {
         if (!initialized || prebuffering) {
@@ -177,7 +187,6 @@ class JitterBuffer(
         val highestSeq = playoutQueue.keys.maxWithOrNull { a, b -> seqDiff(a, b) }
         val hasNewerPackets = highestSeq != null && seqDiff(highestSeq, nextPlaySeq) > 0
 
-        totalLost++
         consecutiveLosses++
         steadyFramesCount = 0
 
@@ -186,6 +195,7 @@ class JitterBuffer(
         }
 
         if (hasNewerPackets) {
+            lostPackets++
             nextPlaySeq = (nextPlaySeq + 1L) and 0xFFFFFFFFL
             consecutiveUnderruns = 0
 
@@ -200,7 +210,8 @@ class JitterBuffer(
                 }
             }
         } else {
-            // True empty-buffer underrun: hold nextPlaySeq so incoming stream resumes cleanly.
+            // True empty-buffer underrun: track separately from packet loss and hold nextPlaySeq.
+            underrunCount++
             consecutiveUnderruns++
             if (consecutiveUnderruns >= 3) {
                 prebuffering = true
@@ -212,8 +223,8 @@ class JitterBuffer(
     }
 
     fun getStats(): JitterStats = synchronized(lock) {
-        val total = totalReceived + totalLost
-        val lossPct = if (total > 0L) (totalLost.toDouble() * 100.0 / total.toDouble()) else 0.0
+        val total = totalReceived + lostPackets
+        val lossPct = if (total > 0L) (lostPackets.toDouble() * 100.0 / total.toDouble()) else 0.0
         JitterStats(
             bufferedFrames = playoutQueue.size,
             targetDelayMs = targetFrames * frameMs,
@@ -221,7 +232,8 @@ class JitterBuffer(
             lossPct = lossPct,
             recoveredFecPackets = recoveredFecPackets,
             totalReceived = totalReceived,
-            totalLost = totalLost
+            lostPackets = lostPackets,
+            underrunCount = underrunCount
         )
     }
 
@@ -237,28 +249,40 @@ class JitterBuffer(
         if (pendingFec.isEmpty()) return
         val resolvedKeys = ArrayList<Long>()
         for ((baseSeq, fecPayload) in pendingFec) {
-            val recovered = try {
+            val result = try {
                 FecDecoder.tryRecover(baseSeq, fecPayload, fecHistory)
             } catch (_: Exception) {
                 resolvedKeys.add(baseSeq)
-                null
+                continue
             }
-            if (recovered != null) {
-                storeFecHistory(recovered.seq, recovered.payload)
-                if (!initialized) {
-                    initialized = true
-                    nextPlaySeq = recovered.seq
-                }
-                if (seqDiff(recovered.seq, nextPlaySeq) >= 0 && !playoutQueue.containsKey(recovered.seq)) {
-                    playoutQueue[recovered.seq] = recovered.payload
-                    recoveredFecPackets++
-                    totalReceived++
-                    if (prebuffering && playoutQueue.size >= targetFrames) {
-                        prebuffering = false
-                        consecutiveUnderruns = 0
+            when (result) {
+                is FecRecoverResult.Recovered -> {
+                    val recovered = result.packet
+                    storeFecHistory(recovered.seq, recovered.payload)
+                    if (!initialized) {
+                        initialized = true
+                        nextPlaySeq = recovered.seq
                     }
+                    if (seqDiff(recovered.seq, nextPlaySeq) >= 0 && !playoutQueue.containsKey(recovered.seq)) {
+                        playoutQueue[recovered.seq] = recovered.payload
+                        recoveredFecPackets++
+                        totalReceived++
+                        if (prebuffering && playoutQueue.size >= targetFrames) {
+                            prebuffering = false
+                            consecutiveUnderruns = 0
+                        }
+                    }
+                    resolvedKeys.add(baseSeq)
                 }
-                resolvedKeys.add(baseSeq)
+
+                is FecRecoverResult.Complete -> {
+                    // All packets in this FEC group are present; evict immediately to avoid re-parsing.
+                    resolvedKeys.add(baseSeq)
+                }
+
+                is FecRecoverResult.Insufficient -> {
+                    // Two or more packets missing; keep parity block until more packets arrive.
+                }
             }
         }
         for (key in resolvedKeys) {

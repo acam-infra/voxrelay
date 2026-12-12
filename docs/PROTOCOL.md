@@ -204,12 +204,13 @@ Both the Android downlink receiver and the desktop UDP uplink receiver buffer in
 
 ## 6. Session Lifecycle
 
-1. **TCP Connect & Handshake**: Client connects to TCP `19554` and sends `hello`. Server generates a non-zero random `uint32` `session_id` and replies with `hello_ack`.
+1. **TCP Connect & Handshake**: Client connects to TCP `19554` and sends `hello` within the server's handshake deadline (default `5 s`). Server generates a non-zero random `uint32` `session_id` and replies with `hello_ack`. All accepted TCP connections—including in-flight handshakes prior to `hello` completion—are tracked by the server and closed immediately on `Server.Stop()` so shutdown never hangs on stalled peers.
 2. **UDP Peer Learning (UDP Mode)**: Client sends a zero-length `VXRA` punch packet (or initial uplink audio packet) to UDP `19555` carrying `session_id`. Server binds the client's UDP source address to the session and begins transmitting downlink audio to that address.
-3. **Full-Duplex Streaming**:
-   - Uplink: Mobile Mic (with Android-owned `mic_gain_db`) -> `VXRA` (`Direction = 0`) -> Desktop Server (reordered + 4+1 FEC recovered via uplink JitterBuffer in UDP mode).
-   - Downlink: Desktop Audio -> `VXRA` (`Direction = 1`) -> Mobile Speaker (reordered + 4+1 FEC recovered via downlink JitterBuffer in UDP mode, with Android-owned `speaker_volume`).
+3. **Full-Duplex Streaming & Idle Gating**:
+   - Uplink: Mobile Mic (with Android-owned `mic_gain_db` and local mute privacy gate) -> `VXRA` (`Direction = 0`) -> Desktop Server (reordered + 4+1 XOR FEC recovered via uplink JitterBuffer in UDP mode; direct in-order delivery with FEC bypassed in TCP mode).
+   - Downlink: Desktop Audio (with idle stream gating when speaker output is disabled) -> `VXRA` (`Direction = 1`) -> Mobile Speaker (reordered + 4+1 XOR FEC recovered via downlink JitterBuffer in UDP mode, with Android-owned `speaker_volume`; direct in-order delivery with FEC bypassed in TCP mode).
+   - When audio is idle or muted, jitter-buffer playout loops park with zero periodic timer wakeups until new frames arrive.
 4. **Bidirectional Heartbeat & Telemetry**:
    - Both sides support `ping` / `pong` every `500 ms` for RTT estimation; missing `pong` replies for `4 s` terminate the dead session.
    - Both sides exchange `stats` every `1 s` (server publishes RTT, uplink loss/jitter, downlink loss, and RMS; client reports downlink loss and RMS).
-5. **Teardown**: Closing the TCP connection (or hitting a 2 s write deadline / 4 s pong timeout) terminates the session cleanly on both sides.
+5. **Teardown**: Closing the TCP connection, shutting down the server (`Stop()`), or hitting a `2 s` write deadline / `4 s` pong timeout terminates the session and any in-flight handshakes cleanly on both sides.

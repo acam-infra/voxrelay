@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -31,8 +32,9 @@ import kotlin.math.tanh
  *   MODE_IN_COMMUNICATION speakerphone routing when using device speakerphone, automatically
  *   bypassing to raw MIC when a wired, USB, BLE, or SCO headset is connected.
  * - Playback: 48 kHz stereo, 5 ms (240 frames / 960 bytes), AudioTrack PERFORMANCE_MODE_LOW_LATENCY.
- * - Pre-allocated scratch/ring buffers in capture & playback loops for zero per-frame GC churn.
- * - AudioFocusRequest lifecycle management, soft-knee tanh peak limiters, and ERROR_DEAD_OBJECT recovery.
+ * - Safe ownership-tracked ArrayBlockingQueue free-buffer pool for uplink PCM frames (zero aliasing).
+ * - Independent per-direction capture/playback lifecycle, AudioFocusRequest management,
+ *   soft-knee tanh peak limiters, and ERROR_DEAD_OBJECT recovery.
  */
 class FullDuplexAudioEngine(
     context: Context,
@@ -51,6 +53,17 @@ class FullDuplexAudioEngine(
     private val captureRunning = AtomicBoolean(false)
     private val playbackRunning = AtomicBoolean(false)
 
+    val isCaptureRunning: Boolean get() = captureRunning.get()
+    val isPlaybackRunning: Boolean get() = playbackRunning.get()
+
+    // Safe ownership-tracked free-buffer pool replacing unprotected circular array reuse.
+    // Callers MUST return buffers via recycleUplinkBuffer() after network send + FEC encoding complete.
+    private val uplinkBufferPool = ArrayBlockingQueue<ByteArray>(UPLINK_POOL_CAPACITY).apply {
+        repeat(UPLINK_POOL_CAPACITY) {
+            offer(ByteArray(micBytesPerFrame))
+        }
+    }
+
     @Volatile var micMuted: Boolean = false
     @Volatile var speakerMuted: Boolean = false
     @Volatile var micGainDb: Float = 0f
@@ -67,6 +80,8 @@ class FullDuplexAudioEngine(
 
     @Volatile private var focusGainScale: Float = 1.0f
     @Volatile private var communicationModeActive: Boolean = false
+    @Volatile private var currentRoutingFullDuplexSpeakerphone: Boolean? = null
+    @Volatile private var currentFocusVoiceComm: Boolean? = null
 
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
@@ -111,6 +126,17 @@ class FullDuplexAudioEngine(
 
     init {
         headsetConnected = isExternalHeadsetConnected()
+    }
+
+    /**
+     * Returns an uplink PCM buffer back to the free-buffer pool once network send and FEC
+     * encoding have finished reading it. Buffers with non-standard sizes or when the pool
+     * is already full are safely discarded for GC.
+     */
+    fun recycleUplinkBuffer(buf: ByteArray) {
+        if (buf.size == micBytesPerFrame) {
+            uplinkBufferPool.offer(buf)
+        }
     }
 
     fun setOnAudioErrorListener(listener: (() -> Unit)?) {
@@ -191,15 +217,36 @@ class FullDuplexAudioEngine(
 
     /**
      * Configures AudioManager communication mode, speakerphone routing, and AudioFocus
-     * for the active audio paths. Must be called off the Main Thread before starting streams.
+     * for the active audio paths. Skips redundant focus/routing churn when the desired
+     * mode is already active so independent per-direction toggles stay glitch-free.
      */
     fun prepareAudioSession(micActive: Boolean, speakerActive: Boolean) {
+        if (!micActive && !speakerActive) {
+            releaseAudioSession()
+            return
+        }
         val useHeadset = isExternalHeadsetConnected()
         headsetConnected = useHeadset
         val fullDuplexSpeakerphone = micActive && speakerActive && !useHeadset
 
-        requestAudioFocus(useVoiceComm = fullDuplexSpeakerphone)
-        configureAudioRouting(fullDuplexSpeakerphone = fullDuplexSpeakerphone)
+        if (audioFocusRequest == null || currentFocusVoiceComm != fullDuplexSpeakerphone) {
+            requestAudioFocus(useVoiceComm = fullDuplexSpeakerphone)
+            currentFocusVoiceComm = fullDuplexSpeakerphone
+        }
+        if (currentRoutingFullDuplexSpeakerphone != fullDuplexSpeakerphone) {
+            configureAudioRouting(fullDuplexSpeakerphone = fullDuplexSpeakerphone)
+            currentRoutingFullDuplexSpeakerphone = fullDuplexSpeakerphone
+        }
+    }
+
+    /**
+     * Releases audio routing and AudioFocus when neither capture nor playback is active.
+     */
+    fun releaseAudioSession() {
+        resetAudioRouting()
+        abandonAudioFocus()
+        currentRoutingFullDuplexSpeakerphone = null
+        currentFocusVoiceComm = null
     }
 
     private fun configureAudioRouting(fullDuplexSpeakerphone: Boolean) {
@@ -369,9 +416,6 @@ class FullDuplexAudioEngine(
         captureThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val shortBuf = ShortArray(micSamplesPerFrame)
-            // Pre-allocated ring of 32 frame buffers (queue capacity is 12) to avoid per-frame GC.
-            val frameRing = Array(CAPTURE_RING_SIZE) { ByteArray(micBytesPerFrame) }
-            var ringIndex = 0
 
             while (captureRunning.get()) {
                 val read = record.read(shortBuf, 0, shortBuf.size, AudioRecord.READ_BLOCKING)
@@ -392,10 +436,10 @@ class FullDuplexAudioEngine(
                     }
                     continue
                 }
+                // Lease an exclusively owned buffer from the free-buffer pool (or allocate safely if pool is empty).
+                // Ownership transfers to the uplink callback, which recycles it after send + FEC finish.
                 val outBytes = if (read == micSamplesPerFrame) {
-                    val slot = frameRing[ringIndex]
-                    ringIndex = (ringIndex + 1) and (CAPTURE_RING_SIZE - 1)
-                    slot
+                    uplinkBufferPool.poll() ?: ByteArray(micBytesPerFrame)
                 } else {
                     ByteArray(read * 2)
                 }
@@ -407,7 +451,12 @@ class FullDuplexAudioEngine(
                     outPcm16Le = outBytes
                 )
                 uplinkRms = rms
-                onUplinkFrameRef.get()?.invoke(outBytes, rms)
+                val callback = onUplinkFrameRef.get()
+                if (callback != null) {
+                    callback.invoke(outBytes, rms)
+                } else {
+                    recycleUplinkBuffer(outBytes)
+                }
             }
         }, "VoxRelay-AudioCapture").apply {
             isDaemon = true
@@ -570,8 +619,7 @@ class FullDuplexAudioEngine(
     fun stopAll() {
         stopCapture()
         stopPlayback()
-        resetAudioRouting()
-        abandonAudioFocus()
+        releaseAudioSession()
     }
 
     fun release() {
@@ -582,7 +630,7 @@ class FullDuplexAudioEngine(
 
     companion object {
         private const val TAG = "FullDuplexAudioEngine"
-        private const val CAPTURE_RING_SIZE = 32
+        private const val UPLINK_POOL_CAPACITY = 16
 
         /**
          * Applies software dB gain + soft-knee peak limiter and packs PCM16LE bytes.

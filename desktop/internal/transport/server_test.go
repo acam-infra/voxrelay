@@ -501,3 +501,84 @@ func TestADBHelperUnauthorizedDeviceError(t *testing.T) {
 		t.Fatalf("expected ErrADBUnauthorized, got %v", err)
 	}
 }
+
+func TestServerStopWithStalledMidHandshakeClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultServerConfig()
+	cfg.TCPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	// Use a long handshake timeout so Stop() would visibly hang if in-flight connections were not closed.
+	cfg.HandshakeTimeout = 30 * time.Second
+
+	srv := NewServer(cfg, ServerCallbacks{})
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Server.Start failed: %v", err)
+	}
+
+	// Client 1: connects and stalls before sending any bytes.
+	stalledSilent, err := net.DialTimeout("tcp", srv.TCPAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial stalledSilent: %v", err)
+	}
+	defer stalledSilent.Close()
+
+	// Client 2: connects, sends a partial frame magic prefix, and stalls mid-handshake.
+	stalledPartial, err := net.DialTimeout("tcp", srv.TCPAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial stalledPartial: %v", err)
+	}
+	defer stalledPartial.Close()
+	if _, err := stalledPartial.Write([]byte("VX")); err != nil {
+		t.Fatalf("write partial handshake: %v", err)
+	}
+
+	// Wait until the server has accepted and registered both in-flight connections.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		count := len(srv.inFlight)
+		srv.mu.RUnlock()
+		if count == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	srv.mu.RLock()
+	inFlightCount := len(srv.inFlight)
+	srv.mu.RUnlock()
+	if inFlightCount != 2 {
+		t.Fatalf("expected 2 in-flight connections before Stop(), got %d", inFlightCount)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- srv.Stop()
+	}()
+
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Server.Stop returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Server.Stop hung waiting on stalled mid-handshake TCP clients")
+	}
+
+	srv.mu.RLock()
+	remaining := len(srv.inFlight)
+	srv.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 in-flight connections after Stop(), got %d", remaining)
+	}
+
+	// Both stalled clients should observe EOF / connection closed promptly.
+	buf := make([]byte, 1)
+	for name, c := range map[string]net.Conn{"stalledSilent": stalledSilent, "stalledPartial": stalledPartial} {
+		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := c.Read(buf); err == nil {
+			t.Fatalf("expected %s to be closed by Server.Stop()", name)
+		}
+	}
+}

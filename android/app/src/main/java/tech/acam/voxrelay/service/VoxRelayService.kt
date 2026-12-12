@@ -30,9 +30,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
-import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tech.acam.voxrelay.R
@@ -52,6 +52,7 @@ import tech.acam.voxrelay.protocol.UdpAudioSocket
 import tech.acam.voxrelay.protocol.WireConstants
 import tech.acam.voxrelay.ui.MainActivity
 import java.io.IOException
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -60,6 +61,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 enum class ConnectionMode {
     WIFI_UDP,
@@ -115,6 +117,69 @@ data class TelemetryState(
 
 class VoxRelayService : Service() {
 
+    /**
+     * Per-generation session ownership container. Encapsulates every socket, stream mux,
+     * FEC encoder, uplink queue, and worker coroutine belonging to a single session generation
+     * so stale cleanup/error handlers can NEVER close a newer session's sockets or release its locks.
+     */
+    private class SessionContext(
+        val generation: Long,
+        val mode: ConnectionMode,
+        val host: String,
+        val tcpPort: Int
+    ) {
+        @Volatile var socket: Socket? = null
+        @Volatile var udpSocket: UdpAudioSocket? = null
+        @Volatile var mux: TcpStreamMux? = null
+        @Volatile var serverAddr: InetAddress? = null
+        @Volatile var serverUdpPort: Int = WireConstants.DEFAULT_UDP_PORT
+        @Volatile var transport: String = WireConstants.TRANSPORT_UDP
+        @Volatile var sessionId: Long = 0L
+
+        val datagramSocket: DatagramSocket?
+            get() = udpSocket?.socket
+
+        val fecEncoder = FecEncoder()
+        val uplinkQueue = ArrayBlockingQueue<ByteArray>(UPLINK_QUEUE_CAPACITY)
+        val uplinkSeq = AtomicLong(0L)
+        val lastPongElapsedMs = AtomicLong(0L)
+
+        @Volatile var connectionJob: Job? = null
+        @Volatile var pingJob: Job? = null
+        @Volatile var uplinkSenderJob: Job? = null
+        @Volatile var udpRxJob: Job? = null
+        @Volatile var udpKeepaliveJob: Job? = null
+
+        fun closeTcpSocket() {
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        fun closeSockets() {
+            closeTcpSocket()
+            try {
+                udpSocket?.close()
+            } catch (_: Exception) {
+            }
+            mux = null
+            socket = null
+            udpSocket = null
+        }
+
+        fun cancelWorkers() {
+            pingJob?.cancel()
+            pingJob = null
+            uplinkSenderJob?.cancel()
+            uplinkSenderJob = null
+            udpRxJob?.cancel()
+            udpRxJob = null
+            udpKeepaliveJob?.cancel()
+            udpKeepaliveJob = null
+        }
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Single-threaded dispatcher serializing all stopSession / reconfigureAudioPaths calls off Main Thread.
@@ -126,25 +191,14 @@ class VoxRelayService : Service() {
     private lateinit var audioEngine: FullDuplexAudioEngine
     private val jitterBuffer = JitterBuffer()
 
-    // Bounded drop-oldest queue decoupling real-time AudioCapture from blocking network I/O & FEC.
-    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(UPLINK_QUEUE_CAPACITY)
-
     private val controlSeq = AtomicLong(1L)
-    private val uplinkSeq = AtomicLong(0L)
     private val wantConnected = AtomicBoolean(false)
-    private val lastPongElapsedMs = AtomicLong(0L)
+    private val sessionGeneration = AtomicLong(0L)
 
-    private var connectionJob: Job? = null
+    @Volatile private var activeSession: SessionContext? = null
     private var uiMeterJob: Job? = null
 
-    @Volatile private var activeMux: TcpStreamMux? = null
-    @Volatile private var activeSocket: Socket? = null
-    @Volatile private var activeUdpSocket: UdpAudioSocket? = null
-    @Volatile private var activeServerAddr: InetAddress? = null
-    @Volatile private var activeServerUdpPort: Int = WireConstants.DEFAULT_UDP_PORT
-    @Volatile private var activeTransport: String = WireConstants.TRANSPORT_UDP
-    @Volatile private var activeSessionId: Long = 0L
-
+    private val powerLockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -154,15 +208,17 @@ class VoxRelayService : Service() {
         createNotificationChannel()
         audioEngine = FullDuplexAudioEngine(this)
         audioEngine.setOnAudioErrorListener {
-            if (wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-                Log.w(TAG, "Audio engine reported dead object; scheduling recovery")
-                scheduleReconfigureAudioPaths()
+            val session = activeSession
+            if (session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+                Log.w(TAG, "Audio engine reported dead object; scheduling full recovery")
+                scheduleReconfigureAudioPaths(session, forceRestart = true)
             }
         }
         audioEngine.registerDeviceMonitor { headset ->
             _uiState.update { it.copy(headsetConnected = headset) }
-            if (wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-                scheduleReconfigureAudioPaths()
+            val session = activeSession
+            if (session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+                scheduleReconfigureAudioPaths(session, forceRestart = true)
             }
         }
         _uiState.update { it.copy(headsetConnected = audioEngine.headsetConnected) }
@@ -194,15 +250,20 @@ class VoxRelayService : Service() {
     }
 
     override fun onDestroy() {
+        sessionGeneration.incrementAndGet()
         wantConnected.set(false)
-        connectionJob?.cancel()
-        connectionJob = null
+        val prev = activeSession
+        activeSession = null
+        prev?.cancelWorkers()
+        prev?.closeSockets()
+        prev?.connectionJob?.cancel()
+        if (prev != null) {
+            drainAndRecycleUplinkQueue(prev)
+        }
         uiMeterJob?.cancel()
         uiMeterJob = null
-        closeTransport()
         audioEngine.release()
         jitterBuffer.reset()
-        uplinkQueue.clear()
         releaseWifiLock()
         releaseWakeLock()
         serviceScope.cancel()
@@ -213,10 +274,25 @@ class VoxRelayService : Service() {
         super.onDestroy()
     }
 
+    private fun isCurrentSession(session: SessionContext): Boolean {
+        return activeSession === session && sessionGeneration.get() == session.generation
+    }
+
     fun startSession(mode: ConnectionMode, host: String, tcpPort: Int) {
         val trimmedHost = host.trim()
         val targetHost = if (mode == ConnectionMode.USB_TCP) "127.0.0.1" else trimmedHost.ifBlank { _uiState.value.wifiHost }
         val targetPort = tcpPort.coerceIn(1, 65535)
+
+        val gen = sessionGeneration.incrementAndGet()
+        val previous = activeSession
+        val session = SessionContext(
+            generation = gen,
+            mode = mode,
+            host = targetHost,
+            tcpPort = targetPort
+        )
+        activeSession = session
+        wantConnected.set(true)
 
         _uiState.update {
             it.copy(
@@ -229,12 +305,23 @@ class VoxRelayService : Service() {
         }
 
         startForegroundSafely()
-        acquireWakeLock()
 
-        wantConnected.set(true)
-        connectionJob?.cancel()
-        connectionJob = serviceScope.launch {
-            runConnectionLoop(mode, targetHost, targetPort)
+        session.connectionJob = serviceScope.launch {
+            // Strictly close the previous generation's sockets and join() its connectionJob
+            // before starting the new generation so old handlers can never interfere.
+            if (previous != null) {
+                previous.cancelWorkers()
+                previous.closeSockets()
+                previous.connectionJob?.cancel()
+                try {
+                    previous.connectionJob?.join()
+                } catch (_: Exception) {
+                }
+                drainAndRecycleUplinkQueue(previous)
+            }
+
+            if (!isCurrentSession(session) || !wantConnected.get()) return@launch
+            runConnectionLoop(session)
         }
 
         startMeterTicker()
@@ -245,9 +332,10 @@ class VoxRelayService : Service() {
      * [reconfigureAudioPathsSerialized] and [runConnectionLoop].
      */
     fun stopSession(stopService: Boolean) {
+        val stopGen = sessionGeneration.incrementAndGet()
         wantConnected.set(false)
-        connectionJob?.cancel()
-        connectionJob = null
+        val previous = activeSession
+        activeSession = null
         uiMeterJob?.cancel()
         uiMeterJob = null
 
@@ -262,46 +350,62 @@ class VoxRelayService : Service() {
         _telemetryState.value = TelemetryState()
 
         serviceScope.launch(NonCancellable + audioControlDispatcher) {
-            closeTransport()
-            audioEngine.stopAll()
-            jitterBuffer.reset()
-            uplinkQueue.clear()
-            releaseWifiLock()
-            releaseWakeLock()
-
-            if (stopService && !wantConnected.get()) {
+            if (previous != null) {
+                previous.cancelWorkers()
+                previous.closeSockets()
+                previous.connectionJob?.cancel()
                 try {
-                    ServiceCompat.stopForeground(this@VoxRelayService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    previous.connectionJob?.join()
                 } catch (_: Exception) {
                 }
-                stopSelf()
+                drainAndRecycleUplinkQueue(previous)
+            }
+
+            if (sessionGeneration.get() == stopGen && !wantConnected.get()) {
+                audioEngine.stopAll()
+                jitterBuffer.reset()
+                releaseWifiLock()
+                releaseWakeLock()
+
+                if (stopService) {
+                    try {
+                        ServiceCompat.stopForeground(this@VoxRelayService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    } catch (_: Exception) {
+                    }
+                    stopSelf()
+                }
             }
         }
     }
 
     fun updateMicEnabled(enabled: Boolean) {
+        localMicEnabled = enabled
         _uiState.update { it.copy(micEnabled = enabled) }
-        if (wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-            scheduleReconfigureAudioPaths()
-            sendControlStateAsync()
+        val session = activeSession
+        if (session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+            scheduleReconfigureAudioPaths(session, forceRestart = false)
+            sendControlStateAsync(session)
         }
         updateNotification()
     }
 
     fun updateSpeakerEnabled(enabled: Boolean) {
         _uiState.update { it.copy(speakerEnabled = enabled) }
-        if (wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-            scheduleReconfigureAudioPaths()
-            sendControlStateAsync()
+        val session = activeSession
+        if (session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+            scheduleReconfigureAudioPaths(session, forceRestart = false)
+            sendControlStateAsync(session)
         }
         updateNotification()
     }
 
     fun updateMicMuted(muted: Boolean) {
+        localMicMuted = muted
         audioEngine.micMuted = muted
         _uiState.update { it.copy(micMuted = muted) }
-        if (wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-            sendControlStateAsync()
+        val session = activeSession
+        if (session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+            sendControlStateAsync(session)
         }
         updateNotification()
     }
@@ -309,8 +413,9 @@ class VoxRelayService : Service() {
     fun updateSpeakerMuted(muted: Boolean) {
         audioEngine.speakerMuted = muted
         _uiState.update { it.copy(speakerMuted = muted) }
-        if (wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-            sendControlStateAsync()
+        val session = activeSession
+        if (session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+            sendControlStateAsync(session)
         }
     }
 
@@ -318,8 +423,9 @@ class VoxRelayService : Service() {
         val clamped = gainDb.coerceIn(-12f, 18f)
         audioEngine.micGainDb = clamped
         _uiState.update { it.copy(micGainDb = clamped) }
-        if (sendControl && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-            sendControlStateAsync()
+        val session = activeSession
+        if (sendControl && session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+            sendControlStateAsync(session)
         }
     }
 
@@ -327,26 +433,28 @@ class VoxRelayService : Service() {
         val clamped = volume.coerceIn(0f, 1.5f)
         audioEngine.speakerVolume = clamped
         _uiState.update { it.copy(speakerVolume = clamped) }
-        if (sendControl && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-            sendControlStateAsync()
+        val session = activeSession
+        if (sendControl && session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
+            sendControlStateAsync(session)
         }
     }
 
     fun notifyAudioPermissionGranted() {
-        if (wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED && _uiState.value.micEnabled) {
-            scheduleReconfigureAudioPaths()
+        val session = activeSession
+        if (session != null && wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED && _uiState.value.micEnabled) {
+            scheduleReconfigureAudioPaths(session, forceRestart = false)
         }
     }
 
-    private suspend fun runConnectionLoop(mode: ConnectionMode, host: String, tcpPort: Int) {
+    private suspend fun runConnectionLoop(session: SessionContext) {
         var backoffMs = 1000L
-        while (wantConnected.get() && coroutineContext.isActive) {
+        while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive) {
             try {
-                runSingleConnection(mode, host, tcpPort)
+                runSingleConnection(session)
                 backoffMs = 1000L
             } catch (e: Exception) {
-                if (!wantConnected.get()) break
-                Log.w(TAG, "Connection dropped: ${e.message}")
+                if (!wantConnected.get() || !isCurrentSession(session)) break
+                Log.w(TAG, "Connection dropped (gen=${session.generation}): ${e.message}")
                 _uiState.update {
                     it.copy(
                         status = ConnectionStatus.RECONNECTING,
@@ -355,15 +463,19 @@ class VoxRelayService : Service() {
                 }
                 updateNotification()
             } finally {
+                session.cancelWorkers()
+                session.closeSockets()
+                drainAndRecycleUplinkQueue(session)
                 withContext(NonCancellable + audioControlDispatcher) {
-                    audioEngine.stopAll()
-                    closeTransport()
-                    releaseWifiLock()
-                    uplinkQueue.clear()
+                    if (isCurrentSession(session)) {
+                        audioEngine.stopAll()
+                        releaseWifiLock()
+                        releaseWakeLock()
+                    }
                 }
             }
 
-            if (!wantConnected.get()) break
+            if (!wantConnected.get() || !isCurrentSession(session)) break
             _uiState.update { it.copy(status = ConnectionStatus.RECONNECTING) }
             updateNotification()
             delay(backoffMs)
@@ -371,7 +483,9 @@ class VoxRelayService : Service() {
         }
     }
 
-    private suspend fun runSingleConnection(mode: ConnectionMode, host: String, tcpPort: Int) {
+    private suspend fun runSingleConnection(session: SessionContext) {
+        if (!isCurrentSession(session)) return
+
         _uiState.update {
             it.copy(
                 status = if (it.status == ConnectionStatus.RECONNECTING) {
@@ -387,13 +501,18 @@ class VoxRelayService : Service() {
         val socket = Socket()
         socket.tcpNoDelay = true
         socket.keepAlive = true
-        socket.connect(InetSocketAddress(host, tcpPort), 5000)
-        activeSocket = socket
+        session.socket = socket
+        socket.connect(InetSocketAddress(session.host, session.tcpPort), 5000)
+
+        if (!isCurrentSession(session) || !wantConnected.get()) {
+            session.closeSockets()
+            return
+        }
 
         val mux = TcpStreamMux(socket.getInputStream(), socket.getOutputStream())
-        activeMux = mux
+        session.mux = mux
 
-        val requestedTransport = if (mode == ConnectionMode.USB_TCP) {
+        val requestedTransport = if (session.mode == ConnectionMode.USB_TCP) {
             WireConstants.TRANSPORT_TCP
         } else {
             WireConstants.TRANSPORT_UDP
@@ -404,7 +523,7 @@ class VoxRelayService : Service() {
         } else {
             null
         }
-        activeUdpSocket = udpSocket
+        session.udpSocket = udpSocket
 
         val state = _uiState.value
         val hello = HelloPayload(
@@ -439,22 +558,21 @@ class VoxRelayService : Service() {
             throw IOException("Server rejected session")
         }
 
-        activeSessionId = ack.sessionId
-        activeTransport = ack.transport
-        activeServerAddr = InetAddress.getByName(host)
-        activeServerUdpPort = ack.udpPort
-
-        // Acquire WifiLock ONLY during active WIFI_UDP streaming; release immediately in USB/TCP mode.
-        if (activeTransport == WireConstants.TRANSPORT_UDP && mode == ConnectionMode.WIFI_UDP) {
-            acquireWifiLock()
-        } else {
-            releaseWifiLock()
+        if (!isCurrentSession(session) || !wantConnected.get()) {
+            session.closeSockets()
+            return
         }
 
+        session.sessionId = ack.sessionId
+        session.transport = ack.transport
+        session.serverAddr = InetAddress.getByName(session.host)
+        session.serverUdpPort = ack.udpPort
+
         jitterBuffer.reset()
-        uplinkQueue.clear()
-        uplinkSeq.set(0L)
-        lastPongElapsedMs.set(SystemClock.elapsedRealtime())
+        drainAndRecycleUplinkQueue(session)
+        session.fecEncoder.reset()
+        session.uplinkSeq.set(0L)
+        session.lastPongElapsedMs.set(SystemClock.elapsedRealtime())
 
         _uiState.update {
             it.copy(
@@ -469,46 +587,47 @@ class VoxRelayService : Service() {
         // Send initial control state.
         sendControlStateLocked(mux)
 
-        // Configure audio paths serialized on audioControlDispatcher.
+        // Configure audio paths & scoped power locks serialized on audioControlDispatcher.
         withContext(audioControlDispatcher) {
-            reconfigureAudioPathsSerialized()
+            reconfigureAudioPathsSerialized(session, forceRestart = true)
         }
 
-        val pingJob = serviceScope.launch {
-            runPingAndStatsLoop(mux)
+        session.pingJob = serviceScope.launch {
+            runPingAndStatsLoop(session, mux)
         }
-        val uplinkSenderJob = serviceScope.launch {
-            runUplinkSenderLoop(mux, udpSocket)
+        session.uplinkSenderJob = serviceScope.launch {
+            runUplinkSenderLoop(session, mux, udpSocket)
         }
-        val udpRxJob = if (activeTransport == WireConstants.TRANSPORT_UDP && udpSocket != null) {
+        session.udpRxJob = if (session.transport == WireConstants.TRANSPORT_UDP && udpSocket != null) {
             serviceScope.launch {
-                runUdpReceiveLoop(udpSocket)
+                runUdpReceiveLoop(session, udpSocket)
             }
         } else {
             null
         }
-        val udpKeepaliveJob = if (activeTransport == WireConstants.TRANSPORT_UDP && udpSocket != null) {
+        session.udpKeepaliveJob = if (session.transport == WireConstants.TRANSPORT_UDP && udpSocket != null) {
             serviceScope.launch {
-                runUdpPunchAndKeepaliveLoop(udpSocket)
+                runUdpPunchAndKeepaliveLoop(session, udpSocket)
             }
         } else {
             null
         }
 
         try {
-            while (wantConnected.get() && coroutineContext.isActive) {
+            while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive) {
                 val frame = mux.readFrame() ?: throw IOException("Server closed TCP stream")
+                if (!isCurrentSession(session)) break
                 when (frame) {
-                    is TcpFrame.Control -> handleControlFrame(frame.frame)
-                    is TcpFrame.Audio -> handleDownlinkPacket(frame.packet)
+                    is TcpFrame.Control -> handleControlFrame(session, frame.frame)
+                    is TcpFrame.Audio -> handleDownlinkPacket(session, frame.packet)
                 }
             }
         } finally {
-            pingJob.cancel()
-            uplinkSenderJob.cancel()
-            udpRxJob?.cancel()
-            udpKeepaliveJob?.cancel()
-            releaseWifiLock()
+            session.cancelWorkers()
+            if (isCurrentSession(session)) {
+                releaseWifiLock()
+                releaseWakeLock()
+            }
         }
     }
 
@@ -520,18 +639,18 @@ class VoxRelayService : Service() {
         }
     }
 
-    private fun sendUdpRegistrationProbe(udpSocket: UdpAudioSocket) {
-        val addr = activeServerAddr ?: return
+    private fun sendUdpRegistrationProbe(session: SessionContext, udpSocket: UdpAudioSocket) {
+        val addr = session.serverAddr ?: return
         val probe = AudioPacket(
             flags = 0,
             channels = WireConstants.DEFAULT_MIC_CHANNELS,
-            sessionId = activeSessionId,
+            sessionId = session.sessionId,
             seq = 0L,
             timestampUs = nowEpochUs(),
             payload = ByteArray(0)
         )
         runCatching {
-            udpSocket.send(probe, addr, activeServerUdpPort)
+            udpSocket.send(probe, addr, session.serverUdpPort)
         }
     }
 
@@ -539,97 +658,118 @@ class VoxRelayService : Service() {
      * Sends 3 spaced UDP punch probes on connect for reliable NAT/endpoint registration,
      * followed by a 3 s zero-byte UDP keepalive whenever mic uplink is disabled.
      */
-    private suspend fun runUdpPunchAndKeepaliveLoop(udpSocket: UdpAudioSocket) {
+    private suspend fun runUdpPunchAndKeepaliveLoop(session: SessionContext, udpSocket: UdpAudioSocket) {
         repeat(UDP_PUNCH_PROBE_COUNT) { idx ->
-            if (!wantConnected.get() || udpSocket.socket.isClosed) return
-            sendUdpRegistrationProbe(udpSocket)
+            if (!wantConnected.get() || !isCurrentSession(session) || udpSocket.socket.isClosed) return
+            sendUdpRegistrationProbe(session, udpSocket)
             if (idx < UDP_PUNCH_PROBE_COUNT - 1) {
                 delay(UDP_PUNCH_PROBE_INTERVAL_MS)
             }
         }
 
-        while (wantConnected.get() && coroutineContext.isActive && !udpSocket.socket.isClosed) {
+        while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive && !udpSocket.socket.isClosed) {
             delay(UDP_KEEPALIVE_INTERVAL_MS)
-            if (!_uiState.value.micEnabled && activeTransport == WireConstants.TRANSPORT_UDP) {
-                sendUdpRegistrationProbe(udpSocket)
+            if (!_uiState.value.micEnabled && session.transport == WireConstants.TRANSPORT_UDP) {
+                sendUdpRegistrationProbe(session, udpSocket)
             }
         }
     }
 
     /**
-     * Dedicated uplink sender coroutine that exclusively owns [FecEncoder] and drains
-     * [uplinkQueue] off the real-time AudioCapture thread.
+     * Dedicated uplink sender coroutine that exclusively owns [SessionContext.fecEncoder],
+     * drains [SessionContext.uplinkQueue] off the real-time AudioCapture thread, and recycles
+     * each PCM buffer back to [FullDuplexAudioEngine.recycleUplinkBuffer] AFTER network send
+     * and FEC encoding complete.
      */
-    private suspend fun runUplinkSenderLoop(mux: TcpStreamMux, udpSocket: UdpAudioSocket?) {
-        val fecEncoder = FecEncoder()
+    private suspend fun runUplinkSenderLoop(
+        session: SessionContext,
+        mux: TcpStreamMux,
+        udpSocket: UdpAudioSocket?
+    ) {
         var consecutiveUdpErrors = 0
 
-        while (wantConnected.get() && coroutineContext.isActive) {
+        while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive) {
             val pcm16Le = try {
-                uplinkQueue.poll(100L, TimeUnit.MILLISECONDS)
+                session.uplinkQueue.poll(100L, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 break
             } ?: continue
 
-            val seq = uplinkSeq.getAndIncrement() and 0xFFFFFFFFL
-            val tsUs = nowEpochUs()
-            val packet = AudioPacket(
-                flags = 0, // Uplink, non-FEC, PCM16LE
-                channels = WireConstants.DEFAULT_MIC_CHANNELS,
-                sessionId = activeSessionId,
-                seq = seq,
-                timestampUs = tsUs,
-                payload = pcm16Le
-            )
+            var udpBackoffMs = 0L
+            var shouldBreak = false
+            try {
+                val seq = session.uplinkSeq.getAndIncrement() and 0xFFFFFFFFL
+                val tsUs = nowEpochUs()
+                val packet = AudioPacket(
+                    flags = 0, // Uplink, non-FEC, PCM16LE
+                    channels = WireConstants.DEFAULT_MIC_CHANNELS,
+                    sessionId = session.sessionId,
+                    seq = seq,
+                    timestampUs = tsUs,
+                    payload = pcm16Le
+                )
 
-            if (activeTransport == WireConstants.TRANSPORT_TCP) {
-                try {
-                    mux.writeAudio(packet)
-                } catch (e: Exception) {
-                    Log.w(TAG, "TCP uplink audio write failed: ${e.message}")
-                    closeActiveSocket()
-                    break
-                }
-            } else {
-                val udp = udpSocket ?: continue
-                val addr = activeServerAddr ?: continue
-                try {
-                    udp.send(packet, addr, activeServerUdpPort)
-                    val fecBlock = fecEncoder.addPacket(seq, pcm16Le)
-                    if (fecBlock != null) {
-                        val fecPacket = AudioPacket(
-                            flags = WireConstants.FLAG_IS_FEC,
-                            channels = WireConstants.DEFAULT_MIC_CHANNELS,
-                            sessionId = activeSessionId,
-                            seq = fecBlock.baseSeq,
-                            timestampUs = tsUs,
-                            payload = fecBlock.fecPayload
-                        )
-                        udp.send(fecPacket, addr, activeServerUdpPort)
+                if (session.transport == WireConstants.TRANSPORT_TCP) {
+                    try {
+                        mux.writeAudio(packet)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "TCP uplink audio write failed (gen=${session.generation}): ${e.message}")
+                        session.closeTcpSocket()
+                        shouldBreak = true
                     }
-                    consecutiveUdpErrors = 0
-                } catch (e: Exception) {
-                    if (!wantConnected.get() || udp.socket.isClosed) break
-                    consecutiveUdpErrors++
-                    val backoffMs = (consecutiveUdpErrors * 50L).coerceAtMost(500L)
-                    if (consecutiveUdpErrors == 1 || consecutiveUdpErrors % 10 == 0) {
-                        Log.w(TAG, "UDP uplink send error (#$consecutiveUdpErrors): ${e.message}")
+                } else {
+                    val udp = udpSocket
+                    val addr = session.serverAddr
+                    if (udp != null && addr != null) {
+                        try {
+                            udp.send(packet, addr, session.serverUdpPort)
+                            val fecBlock = session.fecEncoder.addPacket(seq, pcm16Le)
+                            if (fecBlock != null) {
+                                val fecPacket = AudioPacket(
+                                    flags = WireConstants.FLAG_IS_FEC,
+                                    channels = WireConstants.DEFAULT_MIC_CHANNELS,
+                                    sessionId = session.sessionId,
+                                    seq = fecBlock.baseSeq,
+                                    timestampUs = tsUs,
+                                    payload = fecBlock.fecPayload
+                                )
+                                udp.send(fecPacket, addr, session.serverUdpPort)
+                            }
+                            consecutiveUdpErrors = 0
+                        } catch (e: Exception) {
+                            if (!wantConnected.get() || !isCurrentSession(session) || udp.socket.isClosed) {
+                                shouldBreak = true
+                            } else {
+                                consecutiveUdpErrors++
+                                udpBackoffMs = (consecutiveUdpErrors * 50L).coerceAtMost(500L)
+                                if (consecutiveUdpErrors == 1 || consecutiveUdpErrors % 10 == 0) {
+                                    Log.w(TAG, "UDP uplink send error (#$consecutiveUdpErrors): ${e.message}")
+                                }
+                            }
+                        }
                     }
-                    delay(backoffMs)
                 }
+            } finally {
+                // Return buffer to pool strictly AFTER network send + FEC encoding finish.
+                audioEngine.recycleUplinkBuffer(pcm16Le)
+            }
+
+            if (shouldBreak) break
+            if (udpBackoffMs > 0L) {
+                delay(udpBackoffMs)
             }
         }
     }
 
-    private suspend fun runPingAndStatsLoop(mux: TcpStreamMux) {
+    private suspend fun runPingAndStatsLoop(session: SessionContext, mux: TcpStreamMux) {
         var tick = 0
-        while (wantConnected.get() && coroutineContext.isActive) {
+        while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive) {
             delay(500L)
 
-            val sinceLastPongMs = SystemClock.elapsedRealtime() - lastPongElapsedMs.get()
+            val sinceLastPongMs = SystemClock.elapsedRealtime() - session.lastPongElapsedMs.get()
             if (sinceLastPongMs > PONG_TIMEOUT_MS) {
-                Log.w(TAG, "Pong timeout (${sinceLastPongMs}ms > ${PONG_TIMEOUT_MS}ms); closing socket")
-                closeActiveSocket()
+                Log.w(TAG, "Pong timeout (${sinceLastPongMs}ms > ${PONG_TIMEOUT_MS}ms, gen=${session.generation}); closing socket")
+                session.closeTcpSocket()
                 break
             }
 
@@ -666,25 +806,25 @@ class VoxRelayService : Service() {
                     )
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Ping/stats send failed: ${e.message}")
-                closeActiveSocket()
+                Log.w(TAG, "Ping/stats send failed (gen=${session.generation}): ${e.message}")
+                session.closeTcpSocket()
                 break
             }
         }
     }
 
-    private suspend fun runUdpReceiveLoop(udpSocket: UdpAudioSocket) {
+    private suspend fun runUdpReceiveLoop(session: SessionContext, udpSocket: UdpAudioSocket) {
         val buf = ByteArray(WireConstants.AUDIO_HEADER_SIZE + WireConstants.MAX_AUDIO_PAYLOAD_LEN)
         var consecutiveErrors = 0
-        while (wantConnected.get() && coroutineContext.isActive && !udpSocket.socket.isClosed) {
+        while (wantConnected.get() && isCurrentSession(session) && coroutineContext.isActive && !udpSocket.socket.isClosed) {
             try {
                 val packet = udpSocket.receive(buf)
                 consecutiveErrors = 0
                 if (packet != null) {
-                    handleDownlinkPacket(packet)
+                    handleDownlinkPacket(session, packet)
                 }
             } catch (e: Exception) {
-                if (!wantConnected.get() || udpSocket.socket.isClosed) break
+                if (!wantConnected.get() || !isCurrentSession(session) || udpSocket.socket.isClosed) break
                 consecutiveErrors++
                 val backoffMs = (consecutiveErrors * 50L).coerceAtMost(500L)
                 if (consecutiveErrors == 1 || consecutiveErrors % 10 == 0) {
@@ -695,10 +835,11 @@ class VoxRelayService : Service() {
         }
     }
 
-    private fun handleControlFrame(frame: ControlFrame) {
+    private fun handleControlFrame(session: SessionContext, frame: ControlFrame) {
+        if (!isCurrentSession(session)) return
         when (frame.type) {
             WireConstants.TYPE_PONG -> {
-                lastPongElapsedMs.set(SystemClock.elapsedRealtime())
+                session.lastPongElapsedMs.set(SystemClock.elapsedRealtime())
                 val pong = PingPongPayload.fromJson(frame.payload)
                 if (pong.clientTsUs > 0L) {
                     val rttMs = ((nowMonotonicUs() - pong.clientTsUs).coerceAtLeast(0L)) / 1000.0
@@ -709,8 +850,9 @@ class VoxRelayService : Service() {
             WireConstants.TYPE_PING -> {
                 val ping = PingPongPayload.fromJson(frame.payload)
                 val pong = PingPongPayload(clientTsUs = ping.clientTsUs, serverTsUs = nowEpochUs())
-                val mux = activeMux ?: return
+                val mux = session.mux ?: return
                 serviceScope.launch {
+                    if (!isCurrentSession(session)) return@launch
                     try {
                         mux.writeControl(
                             ControlFrame(
@@ -721,8 +863,8 @@ class VoxRelayService : Service() {
                             )
                         )
                     } catch (e: Exception) {
-                        Log.w(TAG, "Pong reply failed: ${e.message}")
-                        closeActiveSocket()
+                        Log.w(TAG, "Pong reply failed (gen=${session.generation}): ${e.message}")
+                        session.closeTcpSocket()
                     }
                 }
             }
@@ -739,53 +881,77 @@ class VoxRelayService : Service() {
 
             WireConstants.TYPE_CONTROL -> {
                 val ctrl = ControlPayload.fromJson(frame.payload)
-                audioEngine.micMuted = ctrl.micMuted
+
+                // Local Mic Mute Privacy Gate:
+                // Remote Desktop control may mute/disable the mic or adjust gain/volume,
+                // but MUST NEVER silently unmute a locally muted phone mic or re-enable
+                // a locally disabled mic.
+                val effectiveMicEnabled = if (!localMicEnabled) false else ctrl.micEnabled
+                val effectiveMicMuted = if (localMicMuted) true else ctrl.micMuted
+                if (effectiveMicEnabled != ctrl.micEnabled || effectiveMicMuted != ctrl.micMuted) {
+                    Log.i(
+                        TAG,
+                        "Privacy gate blocked remote mic override " +
+                            "(remote enabled=${ctrl.micEnabled}, muted=${ctrl.micMuted}; " +
+                            "local enabled=$localMicEnabled, muted=$localMicMuted)"
+                    )
+                }
+
+                audioEngine.micMuted = effectiveMicMuted
                 audioEngine.speakerMuted = ctrl.speakerMuted
                 audioEngine.micGainDb = ctrl.micGainDb.toFloat().coerceIn(-12f, 18f)
                 audioEngine.speakerVolume = ctrl.speakerVolume.toFloat().coerceIn(0f, 1.5f)
                 val prev = _uiState.value
-                val pathsChanged = prev.micEnabled != ctrl.micEnabled || prev.speakerEnabled != ctrl.speakerEnabled
+                val pathsChanged = prev.micEnabled != effectiveMicEnabled || prev.speakerEnabled != ctrl.speakerEnabled
                 _uiState.update {
                     it.copy(
-                        micEnabled = ctrl.micEnabled,
+                        micEnabled = effectiveMicEnabled,
                         speakerEnabled = ctrl.speakerEnabled,
-                        micMuted = ctrl.micMuted,
+                        micMuted = effectiveMicMuted,
                         speakerMuted = ctrl.speakerMuted,
                         micGainDb = audioEngine.micGainDb,
                         speakerVolume = audioEngine.speakerVolume
                     )
                 }
                 if (pathsChanged) {
-                    scheduleReconfigureAudioPaths()
+                    scheduleReconfigureAudioPaths(session, forceRestart = false)
                 }
                 updateNotification()
             }
         }
     }
 
-    private fun handleDownlinkPacket(packet: AudioPacket) {
+    private fun handleDownlinkPacket(session: SessionContext, packet: AudioPacket) {
+        if (!isCurrentSession(session)) return
         if (!packet.isDownlink) return
         if (packet.isOpus) return
         if (packet.channels !in 1..2) return
         if (!packet.isFec && packet.payload.isEmpty()) return
-        if (activeSessionId != 0L && packet.sessionId != 0L && packet.sessionId != activeSessionId) {
+        if (session.sessionId != 0L && packet.sessionId != 0L && packet.sessionId != session.sessionId) {
             return
         }
         if (!_uiState.value.speakerEnabled) return
         jitterBuffer.pushPacket(packet)
     }
 
-    private fun scheduleReconfigureAudioPaths() {
+    private fun scheduleReconfigureAudioPaths(session: SessionContext, forceRestart: Boolean = false) {
         serviceScope.launch(audioControlDispatcher) {
-            reconfigureAudioPathsSerialized()
+            reconfigureAudioPathsSerialized(session, forceRestart)
         }
     }
 
     /**
      * Must ONLY be called on [audioControlDispatcher].
+     * Implements independent per-direction hardware control: disabling Mic stops ONLY capture
+     * (leaving playback uninterrupted), and disabling Speaker stops ONLY playback (leaving
+     * capture uninterrupted). Full teardown happens only when [forceRestart] is true (initial
+     * connect, headset change, or ERROR_DEAD_OBJECT recovery).
      */
-    private fun reconfigureAudioPathsSerialized() {
-        if (!wantConnected.get() || _uiState.value.status != ConnectionStatus.CONNECTED) {
+    private fun reconfigureAudioPathsSerialized(
+        session: SessionContext,
+        forceRestart: Boolean = false
+    ) {
+        if (!isCurrentSession(session) || !wantConnected.get() || _uiState.value.status != ConnectionStatus.CONNECTED) {
             return
         }
         val state = _uiState.value
@@ -794,17 +960,30 @@ class VoxRelayService : Service() {
         audioEngine.micGainDb = state.micGainDb
         audioEngine.speakerVolume = state.speakerVolume
 
-        audioEngine.stopAll()
-        uplinkQueue.clear()
-
         val canCapture = state.micEnabled && hasRecordAudioPermission()
         val canPlayback = state.speakerEnabled
 
-        if (canCapture || canPlayback) {
-            audioEngine.prepareAudioSession(micActive = canCapture, speakerActive = canPlayback)
+        if (forceRestart) {
+            audioEngine.stopAll()
+            drainAndRecycleUplinkQueue(session)
+        } else {
+            if (!canCapture && audioEngine.isCaptureRunning) {
+                audioEngine.stopCapture()
+                drainAndRecycleUplinkQueue(session)
+            }
+            if (!canPlayback && audioEngine.isPlaybackRunning) {
+                audioEngine.stopPlayback()
+                jitterBuffer.reset()
+            }
         }
 
-        if (canPlayback) {
+        if (canCapture || canPlayback) {
+            audioEngine.prepareAudioSession(micActive = canCapture, speakerActive = canPlayback)
+        } else {
+            audioEngine.releaseAudioSession()
+        }
+
+        if (canPlayback && !audioEngine.isPlaybackRunning) {
             jitterBuffer.reset()
             audioEngine.startPlayback(micActive = canCapture) {
                 jitterBuffer.popFrame()
@@ -814,11 +993,17 @@ class VoxRelayService : Service() {
         if (canCapture) {
             audioEngine.startCapture(speakerActive = canPlayback) { pcmBytes, _ ->
                 // Non-blocking drop-oldest enqueue; real-time capture thread never blocks on I/O.
-                while (!uplinkQueue.offer(pcmBytes)) {
-                    uplinkQueue.poll()
+                // Recycle any dropped buffer back to the free-buffer pool immediately.
+                while (!session.uplinkQueue.offer(pcmBytes)) {
+                    val dropped = session.uplinkQueue.poll()
+                    if (dropped != null) {
+                        audioEngine.recycleUplinkBuffer(dropped)
+                    }
                 }
             }
         }
+
+        updatePowerLocks(session)
 
         _uiState.update {
             it.copy(
@@ -828,14 +1013,22 @@ class VoxRelayService : Service() {
         }
     }
 
-    private fun sendControlStateAsync() {
-        val mux = activeMux ?: return
+    private fun drainAndRecycleUplinkQueue(session: SessionContext) {
+        while (true) {
+            val buf = session.uplinkQueue.poll() ?: break
+            audioEngine.recycleUplinkBuffer(buf)
+        }
+    }
+
+    private fun sendControlStateAsync(session: SessionContext) {
+        val mux = session.mux ?: return
         serviceScope.launch {
+            if (!isCurrentSession(session)) return@launch
             try {
                 sendControlStateLocked(mux)
             } catch (e: Exception) {
-                Log.w(TAG, "Control state send failed: ${e.message}")
-                closeActiveSocket()
+                Log.w(TAG, "Control state send failed (gen=${session.generation}): ${e.message}")
+                session.closeTcpSocket()
             }
         }
     }
@@ -860,11 +1053,31 @@ class VoxRelayService : Service() {
         )
     }
 
+    /**
+     * Zero-wakeup telemetry ticker: suspends without timers whenever disconnected OR when
+     * `_telemetryState.subscriptionCount.value == 0` (app is in background).
+     */
     private fun startMeterTicker() {
         uiMeterJob?.cancel()
         uiMeterJob = serviceScope.launch {
             while (isActive) {
+                if (!wantConnected.get() || _uiState.value.status != ConnectionStatus.CONNECTED) {
+                    _uiState.first { !wantConnected.get() || it.status == ConnectionStatus.CONNECTED }
+                    if (!wantConnected.get()) break
+                }
+                if (_telemetryState.subscriptionCount.value == 0) {
+                    _telemetryState.subscriptionCount.first { it > 0 }
+                    if (!wantConnected.get()) break
+                    if (_uiState.value.status != ConnectionStatus.CONNECTED) continue
+                }
+
                 delay(50L)
+                if (_telemetryState.subscriptionCount.value == 0 ||
+                    _uiState.value.status != ConnectionStatus.CONNECTED
+                ) {
+                    continue
+                }
+
                 val jb = jitterBuffer.getStats()
                 _telemetryState.update {
                     it.copy(
@@ -890,22 +1103,30 @@ class VoxRelayService : Service() {
         }
     }
 
-    private fun closeActiveSocket() {
-        try {
-            activeSocket?.close()
-        } catch (_: Exception) {
-        }
-    }
+    /**
+     * Scopes WakeLock and WifiLock strictly to active streaming (CONNECTED with at least one
+     * audio direction enabled). Releases both locks immediately on disconnect, reconnect backoff,
+     * or when both mic and speaker are disabled.
+     */
+    private fun updatePowerLocks(session: SessionContext?) {
+        val state = _uiState.value
+        val activeStreaming = session != null &&
+            isCurrentSession(session) &&
+            wantConnected.get() &&
+            state.status == ConnectionStatus.CONNECTED &&
+            ((state.micEnabled && hasRecordAudioPermission()) || state.speakerEnabled)
 
-    private fun closeTransport() {
-        activeMux = null
-        closeActiveSocket()
-        activeSocket = null
-        try {
-            activeUdpSocket?.close()
-        } catch (_: Exception) {
+        if (session != null && activeStreaming) {
+            acquireWakeLock()
+            if (session.transport == WireConstants.TRANSPORT_UDP && session.mode == ConnectionMode.WIFI_UDP) {
+                acquireWifiLock()
+            } else {
+                releaseWifiLock()
+            }
+        } else {
+            releaseWifiLock()
+            releaseWakeLock()
         }
-        activeUdpSocket = null
     }
 
     private fun startForegroundSafely() {
@@ -1012,7 +1233,7 @@ class VoxRelayService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock() = synchronized(powerLockGuard) {
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VoxRelay::AudioSession").apply {
@@ -1024,7 +1245,7 @@ class VoxRelayService : Service() {
         }
     }
 
-    private fun releaseWakeLock() {
+    private fun releaseWakeLock() = synchronized(powerLockGuard) {
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
@@ -1033,11 +1254,11 @@ class VoxRelayService : Service() {
         }
     }
 
-    private fun acquireWifiLock() {
+    private fun acquireWifiLock() = synchronized(powerLockGuard) {
         try {
             if (wifiLock == null) {
                 val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                    ?: return
+                    ?: return@synchronized
                 val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     WifiManager.WIFI_MODE_FULL_LOW_LATENCY
                 } else {
@@ -1056,7 +1277,7 @@ class VoxRelayService : Service() {
         }
     }
 
-    private fun releaseWifiLock() {
+    private fun releaseWifiLock() = synchronized(powerLockGuard) {
         try {
             if (wifiLock?.isHeld == true) {
                 wifiLock?.release()
@@ -1099,6 +1320,11 @@ class VoxRelayService : Service() {
 
         private val _telemetryState = MutableStateFlow(TelemetryState())
         val telemetryState: StateFlow<TelemetryState> = _telemetryState.asStateFlow()
+
+        // Local user privacy intent: remote TYPE_CONTROL snapshots may never unmute or re-enable
+        // the phone microphone when the local user has muted or disabled it.
+        @Volatile private var localMicEnabled: Boolean = true
+        @Volatile private var localMicMuted: Boolean = false
 
         @Volatile
         private var instance: VoxRelayService? = null
@@ -1146,6 +1372,7 @@ class VoxRelayService : Service() {
         }
 
         fun setMicEnabled(enabled: Boolean) {
+            localMicEnabled = enabled
             val inst = instance
             if (inst != null) inst.updateMicEnabled(enabled)
             else _uiState.update { it.copy(micEnabled = enabled) }
@@ -1158,6 +1385,7 @@ class VoxRelayService : Service() {
         }
 
         fun setMicMuted(muted: Boolean) {
+            localMicMuted = muted
             val inst = instance
             if (inst != null) inst.updateMicMuted(muted)
             else _uiState.update { it.copy(micMuted = muted) }
@@ -1183,8 +1411,9 @@ class VoxRelayService : Service() {
 
         fun syncControlState() {
             val inst = instance ?: return
+            val session = inst.activeSession ?: return
             if (inst.wantConnected.get() && _uiState.value.status == ConnectionStatus.CONNECTED) {
-                inst.sendControlStateAsync()
+                inst.sendControlStateAsync(session)
             }
         }
 

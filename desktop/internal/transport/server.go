@@ -101,6 +101,7 @@ type Server struct {
 	udpConn  *net.UDPConn
 	udpPort  int
 	active   *clientSession
+	inFlight map[net.Conn]struct{}
 	running  bool
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
@@ -144,8 +145,9 @@ func NewServer(cfg ServerConfig, cb ServerCallbacks) *Server {
 		cfg.HandshakeTimeout = def.HandshakeTimeout
 	}
 	return &Server{
-		cfg: cfg,
-		cb:  cb,
+		cfg:      cfg,
+		cb:       cb,
+		inFlight: make(map[net.Conn]struct{}),
 	}
 }
 
@@ -182,6 +184,9 @@ func (s *Server) Start(ctx context.Context) error {
 	s.tcpLn = tcpLn
 	s.udpConn = udpConn
 	s.udpPort = udpConn.LocalAddr().(*net.UDPAddr).Port
+	if s.inFlight == nil {
+		s.inFlight = make(map[net.Conn]struct{})
+	}
 	s.cancel = cancel
 	s.running = true
 	s.mu.Unlock()
@@ -198,7 +203,7 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop gracefully shuts down listeners, active session, and background goroutines.
+// Stop gracefully shuts down listeners, active session, in-flight handshakes, and background goroutines.
 func (s *Server) Stop() error {
 	var stopErr error
 	s.stopOnce.Do(func() {
@@ -209,6 +214,11 @@ func (s *Server) Stop() error {
 		udpConn := s.udpConn
 		active := s.active
 		s.active = nil
+		inFlight := make([]net.Conn, 0, len(s.inFlight))
+		for c := range s.inFlight {
+			inFlight = append(inFlight, c)
+		}
+		clear(s.inFlight)
 		s.mu.Unlock()
 
 		if cancel != nil {
@@ -216,6 +226,9 @@ func (s *Server) Stop() error {
 		}
 		if active != nil {
 			active.close()
+		}
+		for _, c := range inFlight {
+			_ = c.Close()
 		}
 		if tcpLn != nil {
 			if err := tcpLn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -308,13 +321,29 @@ func (s *Server) acceptTCPLoop(ctx context.Context) {
 			_ = tc.SetKeepAlive(true)
 			_ = tc.SetKeepAlivePeriod(15 * time.Second)
 		}
+		s.mu.Lock()
+		if !s.running {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		if s.inFlight == nil {
+			s.inFlight = make(map[net.Conn]struct{})
+		}
+		s.inFlight[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go s.handleTCPConn(ctx, conn)
 	}
 }
 
 func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 	defer s.wg.Done()
+	defer func() {
+		s.mu.Lock()
+		delete(s.inFlight, conn)
+		s.mu.Unlock()
+	}()
 
 	sr := protocol.NewStreamReader(conn)
 	sw := protocol.NewStreamWriter(conn)
@@ -384,8 +413,13 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	// Replace any previous active session.
+	// Replace any previous active session unless the server is shutting down.
 	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		sess.close()
+		return
+	}
 	prev := s.active
 	s.active = sess
 	s.mu.Unlock()

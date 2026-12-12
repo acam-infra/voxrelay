@@ -170,22 +170,181 @@ class ProtocolTest {
         // [1B groupSize][12 * 2B lengths][480B parity] = 505 bytes
         assertEquals(1 + 12 * 2 + 480, fecBlock.fecPayload.size)
 
-        // Drop packet index 5 (seq 105) and recover.
-        val received = HashMap<Long, ByteArray>()
+        // All packets present -> Complete.
+        val allReceived = HashMap<Long, ByteArray>()
         for (i in 0 until 12) {
-            if (i != 5) {
-                received[100L + i] = packets[i]
-            }
+            allReceived[100L + i] = packets[i]
         }
+        assertEquals(
+            FecRecoverResult.Complete,
+            FecDecoder.tryRecover(100L, fecBlock.fecPayload, allReceived)
+        )
 
-        val recovered = FecDecoder.tryRecover(100L, fecBlock.fecPayload, received)
-        assertNotNull(recovered)
-        assertEquals(105L, recovered!!.seq)
+        // Drop packet index 5 (seq 105) -> Recovered.
+        val received = HashMap(allReceived)
+        received.remove(105L)
+        val result = FecDecoder.tryRecover(100L, fecBlock.fecPayload, received)
+        assertTrue(result is FecRecoverResult.Recovered)
+        val recovered = (result as FecRecoverResult.Recovered).packet
+        assertEquals(105L, recovered.seq)
         assertArrayEquals(packets[5], recovered.payload)
 
-        // Drop a second packet (index 8) -> single-parity XOR must return null.
+        // Drop a second packet (index 8) -> single-parity XOR must return Insufficient.
         received.remove(108L)
-        assertNull(FecDecoder.tryRecover(100L, fecBlock.fecPayload, received))
+        assertEquals(
+            FecRecoverResult.Insufficient,
+            FecDecoder.tryRecover(100L, fecBlock.fecPayload, received)
+        )
+    }
+
+    @Test
+    fun fecEncoder_resetsPartialGroupOnSequenceGapAndHandlesUint32Wrap() {
+        val encoder = FecEncoder(groupSize = 4)
+
+        // Feed partial group (seq 10, 11), then introduce a sequence gap to seq 15.
+        assertNull(encoder.addPacket(10L, ByteArray(480) { 0x11 }))
+        assertNull(encoder.addPacket(11L, ByteArray(480) { 0x22 }))
+
+        // Gap at seq 15 must reset the partial group and start fresh at baseSeq = 15.
+        val groupPayloads = (0 until 4).map { idx ->
+            ByteArray(480) { b -> ((idx + 1) * 29 + b and 0xFF).toByte() }
+        }
+        assertNull(encoder.addPacket(15L, groupPayloads[0]))
+        assertNull(encoder.addPacket(16L, groupPayloads[1]))
+        assertNull(encoder.addPacket(17L, groupPayloads[2]))
+        val block = encoder.addPacket(18L, groupPayloads[3])
+
+        assertNotNull(block)
+        assertEquals(15L, block!!.baseSeq)
+        assertEquals(4, block.groupSize)
+
+        // Verify parity recovers seq 16 cleanly (proving seq 10/11 did not contaminate XOR state).
+        val received = mapOf(
+            15L to groupPayloads[0],
+            17L to groupPayloads[2],
+            18L to groupPayloads[3]
+        )
+        val result = FecDecoder.tryRecover(block.baseSeq, block.fecPayload, received)
+        assertTrue(result is FecRecoverResult.Recovered)
+        val recovered = (result as FecRecoverResult.Recovered).packet
+        assertEquals(16L, recovered.seq)
+        assertArrayEquals(groupPayloads[1], recovered.payload)
+
+        // Verify uint32 wraparound continuity: 0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 1.
+        val wrapPayloads = (0 until 4).map { idx ->
+            ByteArray(480) { b -> ((idx + 5) * 19 + b and 0xFF).toByte() }
+        }
+        assertNull(encoder.addPacket(0xFFFFFFFEL, wrapPayloads[0]))
+        assertNull(encoder.addPacket(0xFFFFFFFFL, wrapPayloads[1]))
+        assertNull(encoder.addPacket(0L, wrapPayloads[2]))
+        val wrapBlock = encoder.addPacket(1L, wrapPayloads[3])
+        assertNotNull(wrapBlock)
+        assertEquals(0xFFFFFFFEL, wrapBlock!!.baseSeq)
+    }
+
+    @Test
+    fun fecDecoder_threeStateCompleteEvictsPendingFecInJitterBuffer() {
+        val jb = JitterBuffer(
+            frameMs = 5,
+            expectedFrameBytes = 960,
+            minDelayMs = 20,
+            maxDelayMs = 60,
+            initialDelayMs = 20
+        )
+        val encoder = FecEncoder(groupSize = 4)
+        val originals = (0 until 4).map { i ->
+            ByteArray(960) { b -> ((i + 3) * 23 + b and 0xFF).toByte() }
+        }
+        var fecBlock: FecBlock? = null
+        for (i in 0 until 4) {
+            fecBlock = encoder.addPacket(i.toLong(), originals[i])
+        }
+        assertNotNull(fecBlock)
+
+        // Push all 4 audio packets first, then push their FEC parity block.
+        // FecDecoder returns Complete -> JitterBuffer MUST immediately evict from pendingFec.
+        for (i in 0 until 4) {
+            jb.pushPacket(
+                AudioPacket(
+                    flags = WireConstants.FLAG_DIRECTION_DOWNLINK,
+                    channels = 2,
+                    sessionId = 1L,
+                    seq = i.toLong(),
+                    timestampUs = i * 5000L,
+                    payload = originals[i]
+                ),
+                arrivalTimeMs = i * 5.0
+            )
+        }
+        jb.pushPacket(
+            AudioPacket(
+                flags = WireConstants.FLAG_DIRECTION_DOWNLINK or WireConstants.FLAG_IS_FEC,
+                channels = 2,
+                sessionId = 1L,
+                seq = fecBlock!!.baseSeq,
+                timestampUs = 20_000L,
+                payload = fecBlock.fecPayload
+            )
+        )
+        assertEquals(0, jb.pendingFecCount)
+        assertEquals(0L, jb.getStats().recoveredFecPackets)
+
+        // Second group (seq 4..7): push FEC while 2 packets are missing -> Insufficient (retained).
+        val group2 = (0 until 4).map { i ->
+            ByteArray(960) { b -> ((i + 11) * 17 + b and 0xFF).toByte() }
+        }
+        var fecBlock2: FecBlock? = null
+        for (i in 0 until 4) {
+            fecBlock2 = encoder.addPacket(4L + i, group2[i])
+        }
+        jb.pushPacket(
+            AudioPacket(
+                flags = WireConstants.FLAG_DIRECTION_DOWNLINK,
+                channels = 2,
+                sessionId = 1L,
+                seq = 4L,
+                timestampUs = 20_000L,
+                payload = group2[0]
+            ),
+            arrivalTimeMs = 20.0
+        )
+        jb.pushPacket(
+            AudioPacket(
+                flags = WireConstants.FLAG_DIRECTION_DOWNLINK,
+                channels = 2,
+                sessionId = 1L,
+                seq = 5L,
+                timestampUs = 25_000L,
+                payload = group2[1]
+            ),
+            arrivalTimeMs = 25.0
+        )
+        jb.pushPacket(
+            AudioPacket(
+                flags = WireConstants.FLAG_DIRECTION_DOWNLINK or WireConstants.FLAG_IS_FEC,
+                channels = 2,
+                sessionId = 1L,
+                seq = fecBlock2!!.baseSeq,
+                timestampUs = 40_000L,
+                payload = fecBlock2.fecPayload
+            )
+        )
+        assertEquals(1, jb.pendingFecCount)
+
+        // Push seq 7 (leaving only seq 6 missing) -> Recovered and evicted immediately.
+        jb.pushPacket(
+            AudioPacket(
+                flags = WireConstants.FLAG_DIRECTION_DOWNLINK,
+                channels = 2,
+                sessionId = 1L,
+                seq = 7L,
+                timestampUs = 35_000L,
+                payload = group2[3]
+            ),
+            arrivalTimeMs = 35.0
+        )
+        assertEquals(0, jb.pendingFecCount)
+        assertEquals(1L, jb.getStats().recoveredFecPackets)
     }
 
     @Test
@@ -242,7 +401,9 @@ class ProtocolTest {
 
         val stats = jb.getStats()
         assertEquals(1L, stats.recoveredFecPackets)
+        assertEquals(0L, stats.lostPackets)
         assertEquals(0L, stats.totalLost)
+        assertEquals(0L, stats.underrunCount)
     }
 
     @Test
@@ -320,6 +481,11 @@ class ProtocolTest {
         repeat(10) {
             jb.popFrame()
         }
+
+        // Empty-buffer underruns must increment underrunCount, NOT lostPackets.
+        val underrunStats = jb.getStats()
+        assertEquals(0L, underrunStats.lostPackets)
+        assertEquals(3L, underrunStats.underrunCount)
 
         // Sender resumes cleanly at seq = 2..7 (enough to satisfy expanded targetFrames <= 6).
         val resumed = (2..7).map { seq -> seq to makeTaggedFrame(seq) }

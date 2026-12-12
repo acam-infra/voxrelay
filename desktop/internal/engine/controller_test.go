@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"math"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,22 +15,23 @@ import (
 )
 
 type mockAudioEngine struct {
-	mu               sync.Mutex
-	devices          []audio.DeviceInfo
-	loopbackRunning  bool
-	loopbackStarts   int
-	loopbackStops    int
-	virtMicRunning   bool
-	virtMicStarts    int
-	virtMicStops     int
-	micGainSetCount  int
-	lastMicGainDB    float64
-	micMuted         bool
-	spkMuted         bool
-	uplinkRMS        atomic.Uint64
-	downlinkRMS      atomic.Uint64
-	onLoopbackPCM    func([]byte)
-	lastWrittenPCM   []byte
+	mu              sync.Mutex
+	devices         []audio.DeviceInfo
+	loopbackRunning bool
+	loopbackStarts  int
+	loopbackStops   int
+	virtMicRunning  bool
+	virtMicStarts   int
+	virtMicStops    int
+	micGainSetCount int
+	lastMicGainDB   float64
+	micMuted        bool
+	spkMuted        bool
+	uplinkRMS       atomic.Uint64
+	downlinkRMS     atomic.Uint64
+	rmsPollCalls    atomic.Int32
+	onLoopbackPCM   func([]byte)
+	lastWrittenPCM  []byte
 }
 
 func (m *mockAudioEngine) ListRenderDevices() ([]audio.DeviceInfo, error) {
@@ -93,13 +96,38 @@ func (m *mockAudioEngine) SetSpeakerMuted(muted bool) {
 	m.spkMuted = muted
 }
 
-func (m *mockAudioEngine) UplinkRMS() float64   { return 0 }
-func (m *mockAudioEngine) DownlinkRMS() float64 { return 0 }
+func (m *mockAudioEngine) UplinkRMS() float64 {
+	m.rmsPollCalls.Add(1)
+	return math.Float64frombits(m.uplinkRMS.Load())
+}
+
+func (m *mockAudioEngine) DownlinkRMS() float64 {
+	m.rmsPollCalls.Add(1)
+	return math.Float64frombits(m.downlinkRMS.Load())
+}
 
 func (m *mockAudioEngine) Close() error {
 	m.StopLoopback()
 	m.StopVirtualMicOutput()
 	return nil
+}
+
+func reserveFreePorts(t *testing.T) (int, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve tcp port: %v", err)
+	}
+	tcpPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve udp port: %v", err)
+	}
+	udpPort := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+	return tcpPort, udpPort
 }
 
 func TestDefaultLoopbackExcludesVirtualMic(t *testing.T) {
@@ -144,7 +172,7 @@ func TestReconnectSessionIDGuard(t *testing.T) {
 		t.Fatalf("stale disconnect clobbered active session 202: %+v", snap)
 	}
 
-	// Matching disconnect clears session 202.
+	// Matching disconnect clears session 202 and stops audio streams.
 	ctrl.handleDisconnect(sess2, nil)
 	snap = ctrl.Snapshot()
 	if snap.Connected || snap.SessionID != 0 {
@@ -152,35 +180,111 @@ func TestReconnectSessionIDGuard(t *testing.T) {
 	}
 }
 
-func TestAudioStreamsStopWhenDisabledAndRestartWhenEnabled(t *testing.T) {
-	eng := &mockAudioEngine{}
+func TestIdleStreamGatingZeroStreamsBeforeConnectAndStopOnDisconnect(t *testing.T) {
+	eng := &mockAudioEngine{
+		devices: []audio.DeviceInfo{
+			{ID: "spk-1", Name: "Speakers (Realtek Audio)", IsDefault: true},
+			{ID: "vmic-1", Name: "CABLE Input (VB-Audio Virtual Cable)", IsVirtualMic: true},
+		},
+	}
+	tcpPort, udpPort := reserveFreePorts(t)
 	cfg := DefaultConfig()
-	cfg.TCPPort = 0
-	cfg.UDPPort = 0
+	cfg.TCPPort = tcpPort
+	cfg.UDPPort = udpPort
+
 	ctrl := NewController(cfg, eng)
 	defer ctrl.Close()
 
-	// Manually mark running to test local and remote toggles without binding fixed ports.
-	ctrl.mu.Lock()
-	ctrl.snap.Running = true
-	ctrl.mu.Unlock()
+	if err := ctrl.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
 
-	ctrl.SetMicEnabled(false)
-	ctrl.SetSpeakerEnabled(false)
-
+	// 0 streams opened before any client connects.
 	eng.mu.Lock()
-	if eng.virtMicStops != 1 || eng.loopbackStops != 1 {
+	if eng.loopbackStarts != 0 || eng.virtMicStarts != 0 || eng.loopbackRunning || eng.virtMicRunning {
 		eng.mu.Unlock()
-		t.Fatalf("expected 1 stop each, got virtMicStops=%d loopbackStops=%d", eng.virtMicStops, eng.loopbackStops)
+		t.Fatalf("expected 0 audio streams opened while idle, got loopbackStarts=%d virtMicStarts=%d", eng.loopbackStarts, eng.virtMicStarts)
 	}
 	eng.mu.Unlock()
 
-	// Remote control re-enables both while running.
-	ctrl.handleControl(nil, &protocol.ControlPayload{
+	// Switching devices or toggling enables while disconnected must still keep 0 streams open.
+	if err := ctrl.SetLoopbackDevice("spk-1"); err != nil {
+		t.Fatalf("SetLoopbackDevice failed: %v", err)
+	}
+	if err := ctrl.SetVirtualMicDevice("vmic-1"); err != nil {
+		t.Fatalf("SetVirtualMicDevice failed: %v", err)
+	}
+	ctrl.SetSpeakerEnabled(true)
+	ctrl.SetMicEnabled(false) // disable mic before connect
+
+	eng.mu.Lock()
+	if eng.loopbackStarts != 0 || eng.virtMicStarts != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected 0 streams started while disconnected, got loopbackStarts=%d virtMicStarts=%d", eng.loopbackStarts, eng.virtMicStarts)
+	}
+	eng.mu.Unlock()
+
+	// Connect client: only enabled direction (speaker loopback) must start.
+	sess := &transport.SessionInfo{SessionID: 42, DeviceName: "Pixel", Transport: "udp"}
+	ctrl.handleConnect(sess)
+
+	eng.mu.Lock()
+	if !eng.loopbackRunning || eng.loopbackStarts != 1 {
+		eng.mu.Unlock()
+		t.Fatalf("expected loopback started on connect, running=%v starts=%d", eng.loopbackRunning, eng.loopbackStarts)
+	}
+	if eng.virtMicRunning || eng.virtMicStarts != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected disabled virtual mic to stay stopped on connect, running=%v starts=%d", eng.virtMicRunning, eng.virtMicStarts)
+	}
+	eng.mu.Unlock()
+
+	// Re-enable mic while connected -> virtual mic starts.
+	ctrl.SetMicEnabled(true)
+	eng.mu.Lock()
+	if !eng.virtMicRunning || eng.virtMicStarts != 1 {
+		eng.mu.Unlock()
+		t.Fatalf("expected virtual mic started when enabled while connected, running=%v starts=%d", eng.virtMicRunning, eng.virtMicStarts)
+	}
+	eng.mu.Unlock()
+
+	// Disconnect client: both streams must stop.
+	ctrl.handleDisconnect(sess, nil)
+	eng.mu.Lock()
+	if eng.loopbackRunning || eng.virtMicRunning {
+		eng.mu.Unlock()
+		t.Fatalf("expected both streams stopped on disconnect, loopback=%v virtMic=%v", eng.loopbackRunning, eng.virtMicRunning)
+	}
+	eng.mu.Unlock()
+}
+
+func TestAudioStreamsStopWhenDisabledAndRestartWhenEnabled(t *testing.T) {
+	eng := &mockAudioEngine{}
+	ctrl := NewController(DefaultConfig(), eng)
+	defer ctrl.Close()
+
+	sess := &transport.SessionInfo{SessionID: 77, DeviceName: "Pixel", Transport: "udp"}
+	ctrl.handleConnect(sess)
+
+	// Remote control disables both while connected.
+	ctrl.handleControl(sess, &protocol.ControlPayload{
+		MicEnabled:     false,
+		SpeakerEnabled: false,
+	})
+
+	eng.mu.Lock()
+	if eng.virtMicRunning || eng.loopbackRunning {
+		eng.mu.Unlock()
+		t.Fatalf("expected streams stopped when remotely disabled, virtMic=%v loopback=%v", eng.virtMicRunning, eng.loopbackRunning)
+	}
+	eng.mu.Unlock()
+
+	// Remote control re-enables both while connected.
+	ctrl.handleControl(sess, &protocol.ControlPayload{
 		MicEnabled:     true,
 		SpeakerEnabled: true,
-		MicGainDB:      25.0,  // clamped to 18
-		SpeakerVolume:  0.0,   // valid 0.0 must be accepted
+		MicGainDB:      25.0, // clamped to 18
+		SpeakerVolume:  0.0,  // valid 0.0 must be accepted
 	})
 
 	eng.mu.Lock()
@@ -216,6 +320,10 @@ func TestAudioStreamsStopWhenDisabledAndRestartWhenEnabled(t *testing.T) {
 
 func TestRMSPollLoopZeroIdleWakeupsWhenDisconnected(t *testing.T) {
 	eng := &mockAudioEngine{}
+	// Even with non-zero RMS values, disconnected rmsPollLoop must not poll or emit.
+	eng.uplinkRMS.Store(math.Float64bits(0.5))
+	eng.downlinkRMS.Store(math.Float64bits(0.5))
+
 	ctrl := NewController(DefaultConfig(), eng)
 	defer ctrl.Close()
 
@@ -233,6 +341,170 @@ func TestRMSPollLoopZeroIdleWakeupsWhenDisconnected(t *testing.T) {
 	<-done
 
 	if got := emissions.Load(); got != 0 {
-		t.Fatalf("expected 0 idle emissions when disconnected and RMS unchanged, got %d", got)
+		t.Fatalf("expected 0 idle emissions when disconnected, got %d", got)
+	}
+	if polls := eng.rmsPollCalls.Load(); polls != 0 {
+		t.Fatalf("expected 0 RMS engine polls when disconnected, got %d", polls)
+	}
+}
+
+func TestNonBlockingDownlinkWriterDropOldest(t *testing.T) {
+	eng := &mockAudioEngine{}
+	ctrl := NewController(DefaultConfig(), eng)
+	defer ctrl.Close()
+
+	firstStarted := make(chan struct{})
+	releaseSend := make(chan struct{})
+
+	var sentMu sync.Mutex
+	var sentIDs []byte
+	var firstOnce sync.Once
+
+	ctrl.downlinkSendHook = func(pcm []byte, channels uint8, tsUS uint64) error {
+		firstOnce.Do(func() {
+			close(firstStarted)
+			<-releaseSend
+		})
+		sentMu.Lock()
+		if len(pcm) > 0 {
+			sentIDs = append(sentIDs, pcm[0])
+		}
+		sentMu.Unlock()
+		return nil
+	}
+
+	sess := &transport.SessionInfo{SessionID: 99, DeviceName: "SlowTCPPhone", Transport: "tcp"}
+	ctrl.handleConnect(sess)
+
+	// Send frame 0 and wait until the writer goroutine is blocked inside sendFn.
+	scratch := make([]byte, 16)
+	scratch[0] = 0
+	ctrl.handleDownlinkPCM(scratch)
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for downlink writer to receive first frame")
+	}
+
+	// Push 19 more frames while writer is blocked; handleDownlinkPCM must never block.
+	start := time.Now()
+	for i := byte(1); i <= 19; i++ {
+		scratch[0] = i // mutate shared scratch buffer like WASAPI does
+		ctrl.handleDownlinkPCM(scratch)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("handleDownlinkPCM blocked on slow writer: took %v", elapsed)
+	}
+
+	// Unblock writer and let queued frames drain.
+	close(releaseSend)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		sentMu.Lock()
+		n := len(sentIDs)
+		sentMu.Unlock()
+		if n >= 1+downlinkQueueCapacity {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	ctrl.handleDisconnect(sess, nil)
+
+	sentMu.Lock()
+	got := append([]byte(nil), sentIDs...)
+	sentMu.Unlock()
+
+	// Expect frame 0 (in flight) + newest 8 frames (12..19) after drop-oldest eviction.
+	want := []byte{0, 12, 13, 14, 15, 16, 17, 18, 19}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d delivered frames %v, got %d frames %v", len(want), want, len(got), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("frame[%d]: want %d, got %d (full=%v)", i, want[i], got[i], got)
+		}
+	}
+}
+
+func TestLocalPrivacyMuteAndDisableAuthority(t *testing.T) {
+	eng := &mockAudioEngine{}
+	ctrl := NewController(DefaultConfig(), eng)
+	defer ctrl.Close()
+
+	// User locally disables and mutes mic on desktop.
+	ctrl.SetMicEnabled(false)
+	ctrl.SetMicMuted(true)
+
+	sess := &transport.SessionInfo{SessionID: 55, DeviceName: "Phone", Transport: "udp"}
+	ctrl.handleConnect(sess)
+
+	// Incoming remote control tries to enable and unmute mic while adjusting speaker volume.
+	ctrl.handleControl(sess, &protocol.ControlPayload{
+		MicEnabled:     true,
+		SpeakerEnabled: true,
+		MicMuted:       false,
+		SpeakerMuted:   false,
+		MicGainDB:      6.0,
+		SpeakerVolume:  0.75,
+	})
+
+	snap := ctrl.Snapshot()
+	if snap.MicEnabled {
+		t.Fatalf("remote control overwrote localMicDisabled=true")
+	}
+	if !snap.MicMuted {
+		t.Fatalf("remote control overwrote localMicMuted=true")
+	}
+	if snap.SpeakerVolume != 0.75 {
+		t.Fatalf("expected non-mic control field SpeakerVolume=0.75 applied, got %f", snap.SpeakerVolume)
+	}
+
+	eng.mu.Lock()
+	if eng.virtMicRunning {
+		eng.mu.Unlock()
+		t.Fatalf("virtual mic stream must not start while locally disabled")
+	}
+	if !eng.micMuted {
+		eng.mu.Unlock()
+		t.Fatalf("audio engine mic must remain muted while locally muted")
+	}
+	eng.mu.Unlock()
+
+	// Uplink audio must be dropped while locally disabled/muted.
+	ctrl.handleUplinkAudio(sess, &protocol.AudioPacket{
+		SessionID: sess.SessionID,
+		Channels:  1,
+		Payload:   []byte{1, 2, 3, 4},
+	})
+	eng.mu.Lock()
+	if len(eng.lastWrittenPCM) != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected uplink PCM dropped while locally muted/disabled, got %d bytes", len(eng.lastWrittenPCM))
+	}
+	eng.mu.Unlock()
+
+	// Desktop explicitly re-enables and unmutes mic.
+	ctrl.SetMicEnabled(true)
+	ctrl.SetMicMuted(false)
+
+	// Now peer mutes mic from Android; desktop adjusts speaker volume -> peer mute must be preserved.
+	ctrl.handleControl(sess, &protocol.ControlPayload{
+		MicEnabled:     true,
+		SpeakerEnabled: true,
+		MicMuted:       true,
+		SpeakerMuted:   false,
+		SpeakerVolume:  0.75,
+	})
+	ctrl.SetSpeakerVolume(0.5)
+
+	snap = ctrl.Snapshot()
+	if !snap.MicMuted {
+		t.Fatalf("expected peer MicMuted=true preserved across unrelated desktop control update")
+	}
+	if snap.SpeakerVolume != 0.5 {
+		t.Fatalf("expected SpeakerVolume=0.5, got %f", snap.SpeakerVolume)
 	}
 }

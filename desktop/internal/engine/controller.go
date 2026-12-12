@@ -14,11 +14,42 @@ import (
 )
 
 const (
-	minMicGainDB     = -12.0
-	maxMicGainDB     = 18.0
-	minSpeakerVolume = 0.0
-	maxSpeakerVolume = 1.5
+	minMicGainDB          = -12.0
+	maxMicGainDB          = 18.0
+	minSpeakerVolume      = 0.0
+	maxSpeakerVolume      = 1.5
+	downlinkQueueCapacity = 8
 )
+
+type downlinkFrame struct {
+	pcm         []byte
+	channels    uint8
+	timestampUS uint64
+}
+
+type downlinkSession struct {
+	ch   chan downlinkFrame
+	stop chan struct{}
+	done chan struct{}
+}
+
+// enqueue pushes a downlink PCM frame without blocking. When the bounded queue
+// is full (e.g. a stalled TCP client), it drops the oldest queued frame first.
+func (d *downlinkSession) enqueue(frame downlinkFrame) {
+	select {
+	case d.ch <- frame:
+		return
+	default:
+	}
+	select {
+	case <-d.ch:
+	default:
+	}
+	select {
+	case d.ch <- frame:
+	default:
+	}
+}
 
 // Config configures the VoxRelay desktop engine controller.
 type Config struct {
@@ -95,6 +126,18 @@ type Controller struct {
 	cancel  context.CancelFunc
 	rmsDone chan struct{}
 
+	// Per-session decoupled downlink audio writer (capacity 8, drop-oldest).
+	downlink         *downlinkSession
+	downlinkSendHook func(pcm []byte, channels uint8, tsUS uint64) error
+
+	// Local desktop privacy authority for microphone state.
+	// Incoming remote control snapshots can never overwrite a locally disabled
+	// or locally muted microphone on the desktop.
+	localMicMuted     bool
+	localMicDisabled  bool
+	remoteMicMuted    bool
+	remoteMicDisabled bool
+
 	usbCleanup func() error
 
 	onStateChange func(Snapshot)
@@ -146,9 +189,10 @@ func NewController(cfg Config, eng audio.AudioEngine) *Controller {
 	}
 
 	c := &Controller{
-		cfg:    cfg,
-		engine: eng,
-		adb:    adb,
+		cfg:              cfg,
+		engine:           eng,
+		adb:              adb,
+		localMicDisabled: !cfg.MicEnabled,
 		snap: Snapshot{
 			TCPPort:        cfg.TCPPort,
 			UDPPort:        cfg.UDPPort,
@@ -278,7 +322,8 @@ func (c *Controller) RefreshDevices() ([]audio.DeviceInfo, error) {
 	return devs, nil
 }
 
-// Start launches the TCP+UDP transport server and initializes WASAPI loopback and virtual mic streams.
+// Start launches the TCP+UDP transport server. WASAPI loopback and virtual mic
+// streams remain closed until a client actually connects (idle stream gating).
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	if c.snap.Running {
@@ -310,50 +355,26 @@ func (c *Controller) Start(ctx context.Context) error {
 		return err
 	}
 
+	rmsDone := make(chan struct{})
 	c.server = srv
 	c.runCtx = runCtx
 	c.cancel = cancel
+	c.rmsDone = rmsDone
 	c.snap.Running = true
 	c.snap.TCPAddr = srv.TCPAddr()
 	c.snap.UDPAddr = srv.UDPAddr()
 	c.snap.UDPPort = srv.UDPPort()
 	c.snap.LocalIPs = discoverLocalIPs()
 	c.snap.LastError = ""
-
-	loopID := c.snap.LoopbackDeviceID
-	virtID := c.snap.VirtualMicDeviceID
-	micEnabled := c.snap.MicEnabled
-	spkEnabled := c.snap.SpeakerEnabled
 	c.mu.Unlock()
 
-	var audioErrs []string
-	if spkEnabled {
-		if err := c.engine.StartLoopback(loopID, c.handleDownlinkPCM); err != nil {
-			audioErrs = append(audioErrs, fmt.Sprintf("loopback: %v", err))
-		}
-	}
-	if micEnabled {
-		if err := c.engine.StartVirtualMicOutput(virtID); err != nil {
-			audioErrs = append(audioErrs, fmt.Sprintf("virtual-mic: %v", err))
-		}
-	}
-	if len(audioErrs) > 0 {
-		c.mu.Lock()
-		c.snap.LastError = strings.Join(audioErrs, "; ")
-		c.mu.Unlock()
-	}
-
-	rmsDone := make(chan struct{})
-	c.mu.Lock()
-	c.rmsDone = rmsDone
-	c.mu.Unlock()
 	go c.rmsPollLoop(runCtx, rmsDone)
 
 	c.emitState()
 	return nil
 }
 
-// Stop gracefully shuts down the server, audio streams, and RMS polling loop.
+// Stop gracefully shuts down the server, audio streams, downlink writer, and RMS polling loop.
 func (c *Controller) Stop() error {
 	c.mu.Lock()
 	if !c.snap.Running {
@@ -363,9 +384,13 @@ func (c *Controller) Stop() error {
 	srv := c.server
 	cancel := c.cancel
 	rmsDone := c.rmsDone
+	ds := c.downlink
 	c.server = nil
 	c.cancel = nil
 	c.rmsDone = nil
+	c.downlink = nil
+	c.remoteMicDisabled = false
+	c.remoteMicMuted = false
 	c.snap.Running = false
 	c.snap.Connected = false
 	c.snap.SessionID = 0
@@ -379,18 +404,26 @@ func (c *Controller) Stop() error {
 	c.snap.JitterMS = 0
 	c.snap.UplinkRMS = 0
 	c.snap.DownlinkRMS = 0
+	c.snap.MicEnabled = !c.localMicDisabled
+	c.snap.MicMuted = c.localMicMuted
 	c.mu.Unlock()
 
+	if ds != nil {
+		close(ds.stop)
+	}
 	if cancel != nil {
 		cancel()
-	}
-	if rmsDone != nil {
-		<-rmsDone
 	}
 
 	var stopErr error
 	if srv != nil {
 		stopErr = srv.Stop()
+	}
+	if ds != nil {
+		<-ds.done
+	}
+	if rmsDone != nil {
+		<-rmsDone
 	}
 	_ = c.engine.Close()
 
@@ -482,12 +515,12 @@ func (c *Controller) SetLoopbackDevice(deviceIDOrName string) error {
 		c.snap.LoopbackDeviceID = ""
 		c.snap.LoopbackDeviceName = "System Default"
 	}
-	running := c.snap.Running
+	connected := c.snap.Connected
 	spkEnabled := c.snap.SpeakerEnabled
 	id := c.snap.LoopbackDeviceID
 	c.mu.Unlock()
 
-	if running && spkEnabled {
+	if connected && spkEnabled {
 		if err := c.engine.StartLoopback(id, c.handleDownlinkPCM); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -515,12 +548,12 @@ func (c *Controller) SetVirtualMicDevice(deviceIDOrName string) error {
 		c.snap.VirtualMicDeviceID = ""
 		c.snap.VirtualMicDeviceName = "Auto Virtual Mic"
 	}
-	running := c.snap.Running
+	connected := c.snap.Connected
 	micEnabled := c.snap.MicEnabled
 	id := c.snap.VirtualMicDeviceID
 	c.mu.Unlock()
 
-	if running && micEnabled {
+	if connected && micEnabled {
 		if err := c.engine.StartVirtualMicOutput(id); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -575,14 +608,19 @@ func (c *Controller) CycleVirtualMicDevice() error {
 
 func (c *Controller) SetMicEnabled(enabled bool) {
 	c.mu.Lock()
-	c.snap.MicEnabled = enabled
-	running := c.snap.Running
+	c.localMicDisabled = !enabled
+	if enabled {
+		c.remoteMicDisabled = false
+	}
+	effectiveEnabled := !c.localMicDisabled && !c.remoteMicDisabled
+	c.snap.MicEnabled = effectiveEnabled
+	connected := c.snap.Connected
 	virtID := c.snap.VirtualMicDeviceID
 	c.mu.Unlock()
 
-	if !enabled {
+	if !effectiveEnabled {
 		c.engine.StopVirtualMicOutput()
-	} else if running {
+	} else if connected {
 		if err := c.engine.StartVirtualMicOutput(virtID); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -596,13 +634,13 @@ func (c *Controller) SetMicEnabled(enabled bool) {
 func (c *Controller) SetSpeakerEnabled(enabled bool) {
 	c.mu.Lock()
 	c.snap.SpeakerEnabled = enabled
-	running := c.snap.Running
+	connected := c.snap.Connected
 	loopID := c.snap.LoopbackDeviceID
 	c.mu.Unlock()
 
 	if !enabled {
 		c.engine.StopLoopback()
-	} else if running {
+	} else if connected {
 		if err := c.engine.StartLoopback(loopID, c.handleDownlinkPCM); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -615,10 +653,15 @@ func (c *Controller) SetSpeakerEnabled(enabled bool) {
 
 func (c *Controller) SetMicMuted(muted bool) {
 	c.mu.Lock()
-	c.snap.MicMuted = muted
+	c.localMicMuted = muted
+	if !muted {
+		c.remoteMicMuted = false
+	}
+	effectiveMuted := c.localMicMuted || c.remoteMicMuted
+	c.snap.MicMuted = effectiveMuted
 	c.mu.Unlock()
 
-	c.engine.SetMicMuted(muted)
+	c.engine.SetMicMuted(effectiveMuted)
 	c.syncControlToClient()
 	c.emitState()
 }
@@ -683,11 +726,51 @@ func (c *Controller) syncControlToClient() {
 	}
 }
 
+func (c *Controller) runDownlinkWriter(ds *downlinkSession, sendFn func(pcm []byte, channels uint8, tsUS uint64) error) {
+	defer close(ds.done)
+	for {
+		select {
+		case <-ds.stop:
+			return
+		case frame := <-ds.ch:
+			select {
+			case <-ds.stop:
+				return
+			default:
+			}
+			if sendFn != nil {
+				_ = sendFn(frame.pcm, frame.channels, frame.timestampUS)
+			}
+		}
+	}
+}
+
+func (c *Controller) stopDownlinkSession() {
+	c.mu.Lock()
+	ds := c.downlink
+	c.downlink = nil
+	c.mu.Unlock()
+
+	if ds != nil {
+		close(ds.stop)
+		<-ds.done
+	}
+}
+
 func (c *Controller) handleConnect(sess *transport.SessionInfo) {
 	if sess == nil {
 		return
 	}
+
+	// Stop any previous session's downlink writer before creating a fresh one.
+	c.stopDownlinkSession()
+
 	c.mu.Lock()
+	c.remoteMicDisabled = false
+	c.remoteMicMuted = false
+	c.snap.MicEnabled = !c.localMicDisabled
+	c.snap.MicMuted = c.localMicMuted
+
 	c.snap.Connected = true
 	c.snap.SessionID = sess.SessionID
 	c.snap.DeviceName = sess.DeviceName
@@ -695,7 +778,52 @@ func (c *Controller) handleConnect(sess *transport.SessionInfo) {
 	c.snap.TransportMode = sess.Transport
 	c.snap.RemoteAddr = sess.RemoteTCPAddr
 	c.snap.LastError = ""
+
+	ds := &downlinkSession{
+		ch:   make(chan downlinkFrame, downlinkQueueCapacity),
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+	c.downlink = ds
+
+	sendFn := c.downlinkSendHook
+	if sendFn == nil && c.server != nil {
+		sendFn = c.server.SendDownlinkPCM
+	}
+
+	loopID := c.snap.LoopbackDeviceID
+	virtID := c.snap.VirtualMicDeviceID
+	micEnabled := c.snap.MicEnabled
+	spkEnabled := c.snap.SpeakerEnabled
+	micMuted := c.snap.MicMuted
+	spkMuted := c.snap.SpeakerMuted
 	c.mu.Unlock()
+
+	go c.runDownlinkWriter(ds, sendFn)
+
+	c.engine.SetMicMuted(micMuted)
+	c.engine.SetSpeakerMuted(spkMuted)
+
+	var audioErrs []string
+	if spkEnabled {
+		if err := c.engine.StartLoopback(loopID, c.handleDownlinkPCM); err != nil {
+			audioErrs = append(audioErrs, fmt.Sprintf("loopback: %v", err))
+		}
+	} else {
+		c.engine.StopLoopback()
+	}
+	if micEnabled {
+		if err := c.engine.StartVirtualMicOutput(virtID); err != nil {
+			audioErrs = append(audioErrs, fmt.Sprintf("virtual-mic: %v", err))
+		}
+	} else {
+		c.engine.StopVirtualMicOutput()
+	}
+	if len(audioErrs) > 0 {
+		c.mu.Lock()
+		c.snap.LastError = strings.Join(audioErrs, "; ")
+		c.mu.Unlock()
+	}
 
 	c.syncControlToClient()
 	c.emitState()
@@ -707,6 +835,15 @@ func (c *Controller) handleDisconnect(sess *transport.SessionInfo, err error) {
 		c.mu.Unlock()
 		return
 	}
+	ds := c.downlink
+	c.downlink = nil
+
+	c.remoteMicDisabled = false
+	c.remoteMicMuted = false
+	c.snap.MicEnabled = !c.localMicDisabled
+	c.snap.MicMuted = c.localMicMuted
+	micMuted := c.snap.MicMuted
+
 	c.snap.Connected = false
 	c.snap.SessionID = 0
 	c.snap.DeviceName = ""
@@ -717,10 +854,21 @@ func (c *Controller) handleDisconnect(sess *transport.SessionInfo, err error) {
 	c.snap.UplinkLossPct = 0
 	c.snap.DownlinkLossPct = 0
 	c.snap.JitterMS = 0
+	c.snap.UplinkRMS = 0
+	c.snap.DownlinkRMS = 0
 	if err != nil {
 		c.snap.LastError = err.Error()
 	}
 	c.mu.Unlock()
+
+	c.engine.StopLoopback()
+	c.engine.StopVirtualMicOutput()
+	c.engine.SetMicMuted(micMuted)
+
+	if ds != nil {
+		close(ds.stop)
+		<-ds.done
+	}
 
 	c.emitState()
 }
@@ -736,13 +884,20 @@ func (c *Controller) handleControl(sess *transport.SessionInfo, ctrl *protocol.C
 	}
 	prevMicEnabled := c.snap.MicEnabled
 	prevSpkEnabled := c.snap.SpeakerEnabled
-	running := c.snap.Running
+	connected := c.snap.Connected
 	virtID := c.snap.VirtualMicDeviceID
 	loopID := c.snap.LoopbackDeviceID
 
-	c.snap.MicEnabled = ctrl.MicEnabled
+	// Record peer state while enforcing local desktop privacy authority:
+	// an incoming remote snapshot must never unmute or re-enable a locally muted/disabled mic.
+	c.remoteMicDisabled = !ctrl.MicEnabled
+	c.remoteMicMuted = ctrl.MicMuted
+	effectiveMicEnabled := !c.localMicDisabled && !c.remoteMicDisabled
+	effectiveMicMuted := c.localMicMuted || c.remoteMicMuted
+
+	c.snap.MicEnabled = effectiveMicEnabled
 	c.snap.SpeakerEnabled = ctrl.SpeakerEnabled
-	c.snap.MicMuted = ctrl.MicMuted
+	c.snap.MicMuted = effectiveMicMuted
 	c.snap.SpeakerMuted = ctrl.SpeakerMuted
 	c.snap.MicGainDB = clampMicGainDB(ctrl.MicGainDB)
 	if ctrl.SpeakerVolume >= 0 {
@@ -750,12 +905,12 @@ func (c *Controller) handleControl(sess *transport.SessionInfo, ctrl *protocol.C
 	}
 	c.mu.Unlock()
 
-	// Stop or start WASAPI streams when Mic/Speaker enabled state changes.
-	if !ctrl.MicEnabled {
+	// Stop or start WASAPI streams when Mic/Speaker enabled state changes (strictly gated on Connected).
+	if !effectiveMicEnabled {
 		if prevMicEnabled {
 			c.engine.StopVirtualMicOutput()
 		}
-	} else if !prevMicEnabled && running {
+	} else if !prevMicEnabled && connected {
 		if err := c.engine.StartVirtualMicOutput(virtID); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -767,7 +922,7 @@ func (c *Controller) handleControl(sess *transport.SessionInfo, ctrl *protocol.C
 		if prevSpkEnabled {
 			c.engine.StopLoopback()
 		}
-	} else if !prevSpkEnabled && running {
+	} else if !prevSpkEnabled && connected {
 		if err := c.engine.StartLoopback(loopID, c.handleDownlinkPCM); err != nil {
 			c.mu.Lock()
 			c.snap.LastError = err.Error()
@@ -775,7 +930,7 @@ func (c *Controller) handleControl(sess *transport.SessionInfo, ctrl *protocol.C
 		}
 	}
 
-	c.engine.SetMicMuted(ctrl.MicMuted)
+	c.engine.SetMicMuted(effectiveMicMuted)
 	c.engine.SetSpeakerMuted(ctrl.SpeakerMuted)
 	c.emitState()
 }
@@ -789,7 +944,7 @@ func (c *Controller) handleUplinkAudio(sess *transport.SessionInfo, pkt *protoco
 		c.mu.RUnlock()
 		return
 	}
-	enabled := c.snap.MicEnabled && !c.snap.MicMuted
+	enabled := c.snap.Connected && c.snap.MicEnabled && !c.snap.MicMuted && !c.localMicDisabled && !c.localMicMuted
 	c.mu.RUnlock()
 	if !enabled {
 		return
@@ -802,15 +957,22 @@ func (c *Controller) handleDownlinkPCM(pcm []byte) {
 		return
 	}
 	c.mu.RLock()
-	srv := c.server
-	enabled := c.snap.Running && c.snap.Connected && c.snap.SpeakerEnabled && !c.snap.SpeakerMuted
+	ds := c.downlink
+	enabled := c.snap.Connected && c.snap.SpeakerEnabled && !c.snap.SpeakerMuted
 	c.mu.RUnlock()
 
-	if !enabled || srv == nil {
+	if !enabled || ds == nil {
 		return
 	}
+	// Copy PCM bytes because WASAPI reuses its capture scratch buffer across callbacks.
+	buf := make([]byte, len(pcm))
+	copy(buf, pcm)
 	// Forward raw PCM16LE without scaling; Android owns speaker volume DSP.
-	_ = srv.SendDownlinkPCM(pcm, audio.LoopbackChannels, uint64(time.Now().UnixMicro()))
+	ds.enqueue(downlinkFrame{
+		pcm:         buf,
+		channels:    audio.LoopbackChannels,
+		timestampUS: uint64(time.Now().UnixMicro()),
+	})
 }
 
 func (c *Controller) handleStats(sess *transport.SessionInfo, stats *protocol.StatsPayload) {
@@ -847,23 +1009,29 @@ func (c *Controller) rmsPollLoop(ctx context.Context, done chan<- struct{}) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			c.mu.RLock()
+			connected := c.snap.Connected
+			c.mu.RUnlock()
+			if !connected {
+				continue
+			}
+
 			ul := c.engine.UplinkRMS()
 			dl := c.engine.DownlinkRMS()
 
 			c.mu.Lock()
+			if !c.snap.Connected {
+				c.mu.Unlock()
+				continue
+			}
 			changed := ul != c.snap.UplinkRMS || dl != c.snap.DownlinkRMS
 			if changed {
 				c.snap.UplinkRMS = ul
 				c.snap.DownlinkRMS = dl
 			}
-			connected := c.snap.Connected
 			c.mu.Unlock()
 
-			// Skip state emissions when disconnected and RMS levels are unchanged (0 idle wakeups).
-			if changed && (connected || ul > 0 || dl > 0) {
-				c.emitState()
-			} else if changed {
-				// Emit once when RMS decays back to zero after disconnect.
+			if changed {
 				c.emitState()
 			}
 		}
