@@ -1,0 +1,209 @@
+# VoxRelay Wire Protocol Specification (v1)
+
+VoxRelay is a low-latency, full-duplex audio bridge between an Android mobile device and a desktop host. This document defines the **Wire Protocol v1** contract shared byte-for-byte between the Go desktop server and the Android client.
+
+## 1. Transport Architecture & Ports
+
+| Channel | Protocol | Default Port | Purpose |
+| :--- | :--- | :--- | :--- |
+| Control (+ optional TCP Audio) | TCP | `19554` | Session handshake, mute/gain control, ping/pong, stats, and multiplexed audio in TCP-only / USB mode |
+| Audio Data + FEC | UDP | `19555` | Low-latency unfragmented audio datagrams and 12+1 XOR FEC parity packets |
+
+Two transport modes are supported and negotiated during the `hello` / `hello_ack` handshake:
+
+1. **UDP Mode (`"transport": "udp"`)** — Default over Wi-Fi / LAN. Control messages travel over TCP (`19554`), while audio and FEC packets travel over UDP (`19555`). The desktop server automatically learns the mobile client's UDP 4-tuple (`ip:port`) upon receiving the first valid uplink audio packet or zero-length UDP punch packet carrying the negotiated `session_id`.
+2. **TCP Mode (`"transport": "tcp"`)** — Designed for USB tethering via `adb reverse tcp:19554 tcp:19554` or restrictive networks where UDP is blocked. Both control frames (`VXRC`) and binary audio/FEC frames (`VXRA`) are multiplexed on the single TCP connection.
+
+All multi-byte integer fields in binary headers are **Big-Endian (network byte order)**. Raw PCM16 audio samples inside payloads are **Little-Endian (`PCM16LE`)** to match native Android `AudioRecord`/`AudioTrack` and desktop audio APIs without byte-swapping.
+
+---
+
+## 2. TCP Stream Multiplexing
+
+Every frame on the TCP stream begins with a 4-byte ASCII magic signature that uniquely identifies the frame type:
+
+- `0x56585243` (`"VXRC"`): JSON Control Frame
+- `0x56585241` (`"VXRA"`): Binary Audio / FEC Frame (identical to UDP datagram format)
+
+### 2.1 Control Frame (`VXRC`)
+
+| Byte Offset | Size | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `0..4` | 4 B | `uint32` BE | Magic `"VXRC"` (`0x56585243`) |
+| `4..8` | 4 B | `uint32` BE | Payload byte length (`0` to `1048576` / 1 MiB) |
+| `8..8+Len` | `Len` B | UTF-8 JSON | JSON Control Envelope |
+
+#### JSON Envelope
+
+```json
+{
+  "type": "hello | hello_ack | control | ping | pong | stats",
+  "seq": 1,
+  "ts_us": 1734000000000000,
+  "payload": {}
+}
+```
+
+#### Message Payloads
+
+1. **`hello`** (Client -> Server, must be first message on TCP connection):
+   ```json
+   {
+     "device_name": "Pixel 9 Pro",
+     "client_version": "0.1.0",
+     "mic_enabled": true,
+     "speaker_enabled": true,
+     "sample_rate": 48000,
+     "mic_channels": 1,
+     "speaker_channels": 2,
+     "frame_ms": 5,
+     "transport": "udp",
+     "udp_port": 19555
+   }
+   ```
+
+2. **`hello_ack`** (Server -> Client):
+   ```json
+   {
+     "session_id": 123456,
+     "accepted": true,
+     "udp_port": 19555,
+     "sample_rate": 48000,
+     "mic_channels": 1,
+     "speaker_channels": 2,
+     "frame_ms": 5,
+     "transport": "udp",
+     "server_name": "VoxRelay-Desktop"
+   }
+   ```
+
+3. **`control`** (Bidirectional state synchronization):
+   ```json
+   {
+     "mic_enabled": true,
+     "speaker_enabled": true,
+     "mic_muted": false,
+     "speaker_muted": false,
+     "mic_gain_db": 0.0,
+     "speaker_volume": 1.0
+   }
+   ```
+
+4. **`ping` / `pong`** (Bidirectional heartbeat every 500 ms for RTT estimation):
+   ```json
+   {
+     "client_ts_us": 1734000000000000,
+     "server_ts_us": 1734000000001250
+   }
+   ```
+   - Initiator sends `ping` with `client_ts_us` set to its monotonic/wall clock in microseconds (`server_ts_us: 0`).
+   - Responder immediately replies with `pong` echoing `client_ts_us` unchanged and populating `server_ts_us` with its local microsecond timestamp.
+
+5. **`stats`** (Periodic telemetry every 1 s):
+   ```json
+   {
+     "rtt_ms": 4.2,
+     "uplink_loss_pct": 0.15,
+     "uplink_jitter_ms": 1.8,
+     "downlink_loss_pct": 0.0,
+     "uplink_rms": 0.082,
+     "downlink_rms": 0.145
+   }
+   ```
+
+---
+
+## 3. Binary Audio Packet (`VXRA`)
+
+Used verbatim both as standalone UDP datagrams and as multiplexed TCP audio frames.
+
+| Byte Offset | Size | Type | Field | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `0..4` | 4 B | `uint32` BE | `Magic` | `"VXRA"` (`0x56585241`) |
+| `4` | 1 B | `uint8` | `VerFlags` | `(Version << 4) \| Flags`, where `Version = 1` |
+| `5` | 1 B | `uint8` | `Channels` | `1` (mono) or `2` (stereo) |
+| `6..8` | 2 B | `uint16` BE | `PayloadLen` | Payload length in bytes (`0` to `4096`) |
+| `8..12` | 4 B | `uint32` BE | `SessionID` | Negotiated `session_id` from `hello_ack` |
+| `12..16` | 4 B | `uint32` BE | `Seq` | Monotonic sequence number per direction (wraps at `2^32`); for FEC packets, `Seq = groupStartSeq` |
+| `16..24` | 8 B | `uint64` BE | `TimestampUS` | Capture timestamp in microseconds |
+| `24..24+PayloadLen` | `PayloadLen` B | `[]byte` | `Payload` | Audio samples, FEC parity block, or empty (`0` B) UDP punch |
+
+### 3.1 `VerFlags` Bit Layout
+
+```text
+Bit:    7   6   5   4 | 3   2   1   0
+      +---------------+---------------+
+      |  Version (1)  | R | C | F | D |
+      +---------------+---------------+
+```
+
+- **Bits 7..4 (`Version`)**: Protocol version (`0x1`, shifted left by 4 -> `0x10`).
+- **Bit 0 (`0x01`, `D` - Direction)**: `0` = Uplink (Mobile Mic -> Desktop), `1` = Downlink (Desktop -> Mobile Speaker).
+- **Bit 1 (`0x02`, `F` - IsFEC)**: `0` = Audio data packet, `1` = XOR FEC parity packet.
+- **Bit 2 (`0x04`, `C` - Codec)**: `0` = Raw `PCM16LE`, `1` = Opus.
+- **Bit 3 (`0x08`, `R` - Reserved)**: Must be `0` in v1.
+
+### 3.2 Audio Data Payload (`IsFEC = 0`)
+
+- **PCM16LE (`Codec = 0`)**: Interleaved signed 16-bit little-endian samples.
+  - 5 ms @ 48 kHz mono: `240 samples * 1 ch * 2 B = 480 B` (504 B total datagram — unfragmented over Ethernet/Wi-Fi).
+  - 5 ms @ 48 kHz stereo: `240 samples * 2 ch * 2 B = 960 B` (984 B total datagram — unfragmented over Ethernet/Wi-Fi).
+- **UDP Punch Packet (`PayloadLen = 0`, `IsFEC = 0`)**: Sent by the mobile client over UDP immediately after receiving `hello_ack` so the desktop server learns the client's UDP source IP and port even before microphone audio starts.
+
+---
+
+## 4. Forward Error Correction (12+1 XOR FEC)
+
+To recover from isolated Wi-Fi packet drops without retransmission latency, senders emit 1 XOR parity packet for every `G = 12` consecutive audio packets (`~8.3%` overhead).
+
+### 4.1 FEC Packet Header
+
+- `Flags`: Same Direction and Codec bits as the protected audio packets, with `FlagFEC` (`0x02`) set.
+- `Channels`: Same as the protected audio packets.
+- `SessionID`: Current session ID.
+- `Seq`: `groupStartSeq` (the `Seq` of the first audio packet in the group).
+- `TimestampUS`: Timestamp of the last audio packet in the group.
+
+### 4.2 FEC Payload Layout
+
+| Byte Offset | Size | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `0` | 1 B | `uint8` | `groupSize` (default `12`, valid `1..255`) |
+| `1 .. 1 + 2*G` | `2*G` B | `G` x `uint16` BE | Original `PayloadLen` of each packet `0..G-1` in the group |
+| `1 + 2*G .. end` | `maxLen` B | `[]byte` | Byte-wise XOR of all `G` payloads (shorter payloads zero-padded to `maxLen`) |
+
+For 5 ms stereo PCM (`960 B`) with `G = 12`, the FEC payload is `1 + 24 + 960 = 985 B` (`1009 B` total UDP datagram).
+
+### 4.3 Single-Loss Recovery
+
+If exactly 1 packet `k` in `[groupStartSeq, groupStartSeq + G - 1]` is missing when the FEC packet and the other `G - 1` packets have arrived:
+
+1. Compute `recovered = parity XOR payload_i` for all present `i != k`.
+2. Slice `recovered` to `lengths[k]`.
+3. Reconstruct the `AudioPacket` with `Seq = groupStartSeq + k` and `Flags = fec.Flags &^ FlagFEC`.
+
+---
+
+## 5. Adaptive Jitter Buffer
+
+Receivers buffer incoming audio frames to absorb network jitter while bounding latency:
+
+- **Target Delay Window**: `20 ms` minimum to `60 ms` maximum (default initial `25 ms`, i.e. 5 frames at 5 ms/frame).
+- **Jitter Estimator**: RFC 3550 interarrival jitter `J += (|D| - J) / 16`, where `D = (arrival_i - arrival_{i-1}) - (ts_i - ts_{i-1})`.
+- **Adaptation**: Target delay tracks `clamp(20ms, 60ms, 20ms + 2.5 * J)`, expanding quickly on jitter bursts and decaying gently when the link stabilizes.
+- **Reordering & Stale Drop**: Out-of-order packets ahead of `nextPlaySeq` are placed into their sequence slot; packets with `Seq < nextPlaySeq` (wrap-safe signed 32-bit comparison) are dropped as late.
+- **FEC Integration**: Incoming data and FEC packets feed the `FECDecoder`; recovered packets that are still ahead of `nextPlaySeq` are inserted directly into the playout buffer.
+
+---
+
+## 6. Session Lifecycle
+
+1. **TCP Connect & Handshake**: Client connects to TCP `19554` and sends `hello`. Server generates a non-zero random `uint32` `session_id` and replies with `hello_ack`.
+2. **UDP Peer Learning (UDP Mode)**: Client sends a zero-length `VXRA` punch packet (or initial uplink audio packet) to UDP `19555` carrying `session_id`. Server binds the client's UDP source address to the session and begins transmitting downlink audio to that address.
+3. **Full-Duplex Streaming**:
+   - Uplink: Mobile Mic -> `VXRA` (`Direction = 0`) -> Desktop Server.
+   - Downlink: Desktop Audio -> `VXRA` (`Direction = 1`) -> Mobile Speaker.
+4. **Heartbeat & Telemetry**:
+   - Server sends `ping` every `500 ms`; client replies with `pong`.
+   - Server emits `stats` every `1 s` with RTT, uplink loss/jitter, downlink loss, and RMS levels.
+5. **Teardown**: Closing the TCP connection terminates the session cleanly on both sides.

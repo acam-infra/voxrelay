@@ -1,0 +1,56 @@
+# =========================
+# Go / Desktop (Windows)
+# =========================
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+dist/
+bin/
+vendor/
+
+# =========================
+# Android / Gradle
+# =========================
+.gradle/
+build/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+.idea/
+*.iml
+.cxx/
+captures/
+.externalNativeBuild/
+proguard/
+
+# =========================
+# OS & Editor Files
+# =========================
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.vscode/
+*.swp
+*.swo
+*~
+
+# =========================
+# Logs & Temporary Files
+# =========================
+*.log
+logs/
+tmp/
+temp/
+.env
+.env.local

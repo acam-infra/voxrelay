@@ -1,0 +1,50 @@
+name: VoxRelay CI (Manual Dispatch Only — Primary Build on CNB)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  desktop-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Test & Build Windows Binaries
+        shell: pwsh
+        run: |
+          go mod tidy
+          go test -v ./internal/protocol/... ./internal/transport/... ./internal/audio/...
+          New-Item -ItemType Directory -Force -Path ../dist | Out-Null
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../dist/voxrelay.exe ./cmd/voxrelay
+          go build -trimpath -ldflags="-s -w" -o ../dist/voxrelay-cli.exe ./cmd/voxrelay-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxrelay-windows-amd64
+          path: dist/
+
+  android-client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Unit Test & Assemble Debug APK
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxrelay-android-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk

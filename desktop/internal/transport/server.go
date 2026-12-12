@@ -1,0 +1,894 @@
+package transport
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/acam-infra/voxrelay/desktop/internal/protocol"
+)
+
+var (
+	ErrNoActiveSession = errors.New("transport: no active client session")
+	ErrUDPPeerNotReady = errors.New("transport: client UDP address not yet learned")
+)
+
+// ServerConfig configures the full-duplex TCP+UDP VoxRelay transport server.
+type ServerConfig struct {
+	TCPAddr         string
+	UDPAddr         string
+	ServerName      string
+	SampleRate      int
+	MicChannels     int
+	SpeakerChannels int
+	FrameMS         int
+	EnableFEC       bool
+	PingInterval    time.Duration
+	StatsInterval   time.Duration
+	HandshakeTimeout time.Duration
+}
+
+// DefaultServerConfig returns production defaults matching Wire Protocol v1.
+func DefaultServerConfig() ServerConfig {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "VoxRelay-Desktop"
+	}
+	return ServerConfig{
+		TCPAddr:         fmt.Sprintf(":%d", protocol.DefaultTCPPort),
+		UDPAddr:         fmt.Sprintf(":%d", protocol.DefaultUDPPort),
+		ServerName:      host,
+		SampleRate:      protocol.DefaultSampleRate,
+		MicChannels:     protocol.DefaultMicChannels,
+		SpeakerChannels: protocol.DefaultSpeakerChannels,
+		FrameMS:         protocol.DefaultFrameMS,
+		EnableFEC:       true,
+		PingInterval:    500 * time.Millisecond,
+		StatsInterval:   1 * time.Second,
+		HandshakeTimeout: 5 * time.Second,
+	}
+}
+
+// ServerCallbacks receives session lifecycle, control, audio, and telemetry events.
+type ServerCallbacks struct {
+	OnConnect     func(sess *SessionInfo)
+	OnDisconnect  func(sess *SessionInfo, err error)
+	OnControl     func(sess *SessionInfo, ctrl *protocol.ControlPayload)
+	OnUplinkAudio func(sess *SessionInfo, pkt *protocol.AudioPacket)
+	OnStats       func(sess *SessionInfo, stats *protocol.StatsPayload)
+}
+
+// SessionInfo is an immutable snapshot of a connected mobile client session.
+type SessionInfo struct {
+	SessionID       uint32
+	DeviceName      string
+	ClientVersion   string
+	Transport       string
+	RemoteTCPAddr   string
+	RemoteUDPAddr   string
+	SampleRate      int
+	MicChannels     int
+	SpeakerChannels int
+	FrameMS         int
+	MicEnabled      bool
+	SpeakerEnabled  bool
+}
+
+// Server manages the TCP control/audio listener, UDP audio socket, and active mobile session.
+type Server struct {
+	cfg ServerConfig
+	cb  ServerCallbacks
+
+	mu       sync.RWMutex
+	tcpLn    net.Listener
+	udpConn  *net.UDPConn
+	udpPort  int
+	active   *clientSession
+	running  bool
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+}
+
+// NewServer creates a new VoxRelay full-duplex transport server.
+func NewServer(cfg ServerConfig, cb ServerCallbacks) *Server {
+	def := DefaultServerConfig()
+	if cfg.TCPAddr == "" {
+		cfg.TCPAddr = def.TCPAddr
+	}
+	if cfg.UDPAddr == "" {
+		cfg.UDPAddr = def.UDPAddr
+	}
+	if cfg.ServerName == "" {
+		cfg.ServerName = def.ServerName
+	}
+	if cfg.SampleRate <= 0 {
+		cfg.SampleRate = def.SampleRate
+	}
+	if cfg.MicChannels <= 0 {
+		cfg.MicChannels = def.MicChannels
+	}
+	if cfg.SpeakerChannels <= 0 {
+		cfg.SpeakerChannels = def.SpeakerChannels
+	}
+	if cfg.FrameMS <= 0 {
+		cfg.FrameMS = def.FrameMS
+	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = def.PingInterval
+	}
+	if cfg.StatsInterval <= 0 {
+		cfg.StatsInterval = def.StatsInterval
+	}
+	if cfg.HandshakeTimeout <= 0 {
+		cfg.HandshakeTimeout = def.HandshakeTimeout
+	}
+	return &Server{
+		cfg: cfg,
+		cb:  cb,
+	}
+}
+
+// Start binds the TCP and UDP sockets and starts accepting mobile client connections.
+func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return errors.New("transport: server already running")
+	}
+
+	tcpLn, err := net.Listen("tcp", s.cfg.TCPAddr)
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("transport: listen tcp %s: %w", s.cfg.TCPAddr, err)
+	}
+
+	udpAddr, err := net.ResolveUDPAddr("udp", s.cfg.UDPAddr)
+	if err != nil {
+		_ = tcpLn.Close()
+		s.mu.Unlock()
+		return fmt.Errorf("transport: resolve udp %s: %w", s.cfg.UDPAddr, err)
+	}
+	udpConn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		_ = tcpLn.Close()
+		s.mu.Unlock()
+		return fmt.Errorf("transport: listen udp %s: %w", s.cfg.UDPAddr, err)
+	}
+	_ = udpConn.SetReadBuffer(256 * 1024)
+	_ = udpConn.SetWriteBuffer(256 * 1024)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	s.tcpLn = tcpLn
+	s.udpConn = udpConn
+	s.udpPort = udpConn.LocalAddr().(*net.UDPAddr).Port
+	s.cancel = cancel
+	s.running = true
+	s.mu.Unlock()
+
+	s.wg.Add(2)
+	go s.acceptTCPLoop(runCtx)
+	go s.readUDPLoop(runCtx)
+
+	go func() {
+		<-runCtx.Done()
+		_ = s.Stop()
+	}()
+
+	return nil
+}
+
+// Stop gracefully shuts down listeners, active session, and background goroutines.
+func (s *Server) Stop() error {
+	var stopErr error
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.running = false
+		cancel := s.cancel
+		tcpLn := s.tcpLn
+		udpConn := s.udpConn
+		active := s.active
+		s.active = nil
+		s.mu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if active != nil {
+			active.close()
+		}
+		if tcpLn != nil {
+			if err := tcpLn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				stopErr = err
+			}
+		}
+		if udpConn != nil {
+			if err := udpConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && stopErr == nil {
+				stopErr = err
+			}
+		}
+		s.wg.Wait()
+	})
+	return stopErr
+}
+
+// TCPAddr returns the bound TCP listener address, or empty string if not started.
+func (s *Server) TCPAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.tcpLn == nil {
+		return ""
+	}
+	return s.tcpLn.Addr().String()
+}
+
+// UDPAddr returns the bound UDP socket address, or empty string if not started.
+func (s *Server) UDPAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.udpConn == nil {
+		return ""
+	}
+	return s.udpConn.LocalAddr().String()
+}
+
+// UDPPort returns the bound UDP port number.
+func (s *Server) UDPPort() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.udpPort
+}
+
+// ActiveSession returns a snapshot of the currently connected client session, or nil.
+func (s *Server) ActiveSession() *SessionInfo {
+	s.mu.RLock()
+	sess := s.active
+	s.mu.RUnlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.snapshot()
+}
+
+// SendControl transmits a control payload to the active mobile client.
+func (s *Server) SendControl(ctrl *protocol.ControlPayload) error {
+	s.mu.RLock()
+	sess := s.active
+	s.mu.RUnlock()
+	if sess == nil {
+		return ErrNoActiveSession
+	}
+	return sess.sendControl(ctrl)
+}
+
+// SendDownlinkPCM wraps raw PCM16LE bytes into a downlink AudioPacket (plus 12+1 XOR FEC when enabled)
+// and transmits it over UDP or TCP depending on the negotiated session transport mode.
+func (s *Server) SendDownlinkPCM(pcm []byte, channels uint8, timestampUS uint64) error {
+	s.mu.RLock()
+	sess := s.active
+	s.mu.RUnlock()
+	if sess == nil {
+		return ErrNoActiveSession
+	}
+	return sess.sendDownlinkPCM(pcm, channels, timestampUS)
+}
+
+func (s *Server) acceptTCPLoop(ctx context.Context) {
+	defer s.wg.Done()
+	for {
+		conn, err := s.tcpLn.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		}
+		s.wg.Add(1)
+		go s.handleTCPConn(ctx, conn)
+	}
+}
+
+func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
+	defer s.wg.Done()
+
+	sr := protocol.NewStreamReader(conn)
+	sw := protocol.NewStreamWriter(conn)
+
+	_ = conn.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
+	frame, err := sr.ReadFrame()
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	if frame.Kind != protocol.FrameKindControl || frame.Control.Type != protocol.MsgTypeHello {
+		_ = conn.Close()
+		return
+	}
+
+	var hello protocol.HelloPayload
+	if err := frame.Control.UnmarshalPayload(&hello); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	transportMode := protocol.TransportUDP
+	if hello.Transport == protocol.TransportTCP {
+		transportMode = protocol.TransportTCP
+	}
+	sampleRate := s.cfg.SampleRate
+	if hello.SampleRate > 0 {
+		sampleRate = hello.SampleRate
+	}
+	micCh := s.cfg.MicChannels
+	if hello.MicChannels == 1 || hello.MicChannels == 2 {
+		micCh = hello.MicChannels
+	}
+	spkCh := s.cfg.SpeakerChannels
+	if hello.SpeakerChannels == 1 || hello.SpeakerChannels == 2 {
+		spkCh = hello.SpeakerChannels
+	}
+	frameMS := s.cfg.FrameMS
+	if hello.FrameMS > 0 {
+		frameMS = hello.FrameMS
+	}
+
+	sessID := generateSessionID()
+	ack := protocol.HelloAckPayload{
+		SessionID:       sessID,
+		Accepted:        true,
+		UDPPort:         s.UDPPort(),
+		SampleRate:      sampleRate,
+		MicChannels:     micCh,
+		SpeakerChannels: spkCh,
+		FrameMS:         frameMS,
+		Transport:       transportMode,
+		ServerName:      s.cfg.ServerName,
+	}
+
+	sess := newClientSession(ctx, s, conn, sr, sw, sessID, hello, ack)
+
+	ackEnv, err := protocol.NewControlEnvelope(protocol.MsgTypeHelloAck, sess.nextCtrlSeq(), time.Now().UnixMicro(), ack)
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	if err := sw.WriteControl(ackEnv); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	// Replace any previous active session.
+	s.mu.Lock()
+	prev := s.active
+	s.active = sess
+	s.mu.Unlock()
+	if prev != nil {
+		prev.close()
+	}
+
+	if s.cb.OnConnect != nil {
+		s.cb.OnConnect(sess.snapshot())
+	}
+
+	disconnectErr := sess.run()
+
+	s.mu.Lock()
+	if s.active == sess {
+		s.active = nil
+	}
+	s.mu.Unlock()
+
+	if s.cb.OnDisconnect != nil {
+		s.cb.OnDisconnect(sess.snapshot(), disconnectErr)
+	}
+}
+
+func (s *Server) readUDPLoop(ctx context.Context) {
+	defer s.wg.Done()
+	buf := make([]byte, protocol.AudioHeaderSize+protocol.MaxAudioPayload+64)
+	for {
+		n, remoteAddr, err := s.udpConn.ReadFromUDP(buf)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		pkt, err := protocol.DecodeAudioPacket(buf[:n])
+		if err != nil {
+			continue
+		}
+
+		s.mu.RLock()
+		sess := s.active
+		s.mu.RUnlock()
+		if sess == nil || pkt.SessionID != sess.id {
+			continue
+		}
+
+		// Automatically learn/refresh the client's UDP 4-tuple from uplink/punch packets.
+		sess.setUDPPeer(remoteAddr)
+
+		// Zero-length non-FEC packet is a UDP NAT punch/keepalive packet.
+		if len(pkt.Payload) == 0 && !pkt.IsFEC() {
+			continue
+		}
+		sess.handleUplinkPacket(pkt)
+	}
+}
+
+type clientSession struct {
+	server *Server
+	id     uint32
+	conn   net.Conn
+	sr     *protocol.StreamReader
+	sw     *protocol.StreamWriter
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	infoMu sync.RWMutex
+	info   SessionInfo
+	peer   *net.UDPAddr
+
+	ctrlSeq atomic.Uint64
+
+	// Downlink sending state.
+	dlMu     sync.Mutex
+	dlSeq    uint32
+	dlFEC    *protocol.FECEncoder
+	dlUDPBuf []byte
+	dlRMS    float64
+
+	// Uplink FEC & telemetry state.
+	ulMu            sync.Mutex
+	ulFEC           *protocol.FECDecoder
+	ulInitialized   bool
+	ulBaseSeq       uint32
+	ulHighestSeq    uint32
+	ulReceived      uint64
+	ulHasTiming     bool
+	ulLastArrivalUS int64
+	ulLastPacketTS  uint64
+	ulJitterUS      float64
+	ulRMS           float64
+
+	// RTT & client-reported stats.
+	statMu          sync.Mutex
+	rttMS           float64
+	hasRTT          bool
+	downlinkLossPct float64
+	downlinkRMS     float64
+}
+
+func newClientSession(
+	parent context.Context,
+	server *Server,
+	conn net.Conn,
+	sr *protocol.StreamReader,
+	sw *protocol.StreamWriter,
+	id uint32,
+	hello protocol.HelloPayload,
+	ack protocol.HelloAckPayload,
+) *clientSession {
+	ctx, cancel := context.WithCancel(parent)
+	var dlFEC *protocol.FECEncoder
+	var ulFEC *protocol.FECDecoder
+	if server.cfg.EnableFEC {
+		dlFEC = protocol.NewFECEncoder(protocol.DefaultFECGroupSize)
+		ulFEC = protocol.NewFECDecoder()
+	}
+	return &clientSession{
+		server: server,
+		id:     id,
+		conn:   conn,
+		sr:     sr,
+		sw:     sw,
+		ctx:    ctx,
+		cancel: cancel,
+		info: SessionInfo{
+			SessionID:       id,
+			DeviceName:      hello.DeviceName,
+			ClientVersion:   hello.ClientVersion,
+			Transport:       ack.Transport,
+			RemoteTCPAddr:   conn.RemoteAddr().String(),
+			SampleRate:      ack.SampleRate,
+			MicChannels:     ack.MicChannels,
+			SpeakerChannels: ack.SpeakerChannels,
+			FrameMS:         ack.FrameMS,
+			MicEnabled:      hello.MicEnabled,
+			SpeakerEnabled:  hello.SpeakerEnabled,
+		},
+		dlFEC:    dlFEC,
+		dlUDPBuf: make([]byte, protocol.AudioHeaderSize+protocol.MaxAudioPayload),
+		ulFEC:    ulFEC,
+	}
+}
+
+func (cs *clientSession) nextCtrlSeq() uint64 {
+	return cs.ctrlSeq.Add(1)
+}
+
+func (cs *clientSession) snapshot() *SessionInfo {
+	cs.infoMu.RLock()
+	cp := cs.info
+	cs.infoMu.RUnlock()
+	return &cp
+}
+
+func (cs *clientSession) setUDPPeer(addr *net.UDPAddr) {
+	if addr == nil {
+		return
+	}
+	cs.infoMu.Lock()
+	if cs.peer == nil || cs.peer.Port != addr.Port || !cs.peer.IP.Equal(addr.IP) {
+		cp := &net.UDPAddr{
+			IP:   append(net.IP(nil), addr.IP...),
+			Port: addr.Port,
+			Zone: addr.Zone,
+		}
+		cs.peer = cp
+		cs.info.RemoteUDPAddr = cp.String()
+	}
+	cs.infoMu.Unlock()
+}
+
+func (cs *clientSession) getUDPPeer() *net.UDPAddr {
+	cs.infoMu.RLock()
+	p := cs.peer
+	cs.infoMu.RUnlock()
+	return p
+}
+
+func (cs *clientSession) close() {
+	cs.cancel()
+	_ = cs.conn.Close()
+}
+
+func (cs *clientSession) run() error {
+	var loopWG sync.WaitGroup
+	loopWG.Add(2)
+	go func() {
+		defer loopWG.Done()
+		cs.pingLoop()
+	}()
+	go func() {
+		defer loopWG.Done()
+		cs.statsLoop()
+	}()
+
+	readErr := cs.readTCPLoop()
+	cs.close()
+	loopWG.Wait()
+	if errors.Is(readErr, io.EOF) || errors.Is(readErr, net.ErrClosed) {
+		return nil
+	}
+	return readErr
+}
+
+func (cs *clientSession) readTCPLoop() error {
+	for {
+		frame, err := cs.sr.ReadFrame()
+		if err != nil {
+			return err
+		}
+		switch frame.Kind {
+		case protocol.FrameKindControl:
+			cs.handleControlFrame(frame.Control)
+		case protocol.FrameKindAudio:
+			if frame.Audio.SessionID != cs.id {
+				continue
+			}
+			if len(frame.Audio.Payload) == 0 && !frame.Audio.IsFEC() {
+				continue
+			}
+			cs.handleUplinkPacket(frame.Audio)
+		}
+	}
+}
+
+func (cs *clientSession) handleControlFrame(env *protocol.ControlEnvelope) {
+	switch env.Type {
+	case protocol.MsgTypeControl:
+		var ctrl protocol.ControlPayload
+		if err := env.UnmarshalPayload(&ctrl); err != nil {
+			return
+		}
+		cs.infoMu.Lock()
+		cs.info.MicEnabled = ctrl.MicEnabled
+		cs.info.SpeakerEnabled = ctrl.SpeakerEnabled
+		cs.infoMu.Unlock()
+		if cs.server.cb.OnControl != nil {
+			cs.server.cb.OnControl(cs.snapshot(), &ctrl)
+		}
+
+	case protocol.MsgTypePing:
+		var pp protocol.PingPongPayload
+		if err := env.UnmarshalPayload(&pp); err != nil {
+			return
+		}
+		pp.ServerTsUS = time.Now().UnixMicro()
+		pongEnv, err := protocol.NewControlEnvelope(protocol.MsgTypePong, cs.nextCtrlSeq(), pp.ServerTsUS, pp)
+		if err == nil {
+			_ = cs.sw.WriteControl(pongEnv)
+		}
+
+	case protocol.MsgTypePong:
+		var pp protocol.PingPongPayload
+		if err := env.UnmarshalPayload(&pp); err != nil || pp.ClientTsUS <= 0 {
+			return
+		}
+		nowUS := time.Now().UnixMicro()
+		if nowUS >= pp.ClientTsUS {
+			sampleMS := float64(nowUS-pp.ClientTsUS) / 1000.0
+			cs.statMu.Lock()
+			if !cs.hasRTT {
+				cs.rttMS = sampleMS
+				cs.hasRTT = true
+			} else {
+				cs.rttMS = cs.rttMS*0.8 + sampleMS*0.2
+			}
+			cs.statMu.Unlock()
+		}
+
+	case protocol.MsgTypeStats:
+		var st protocol.StatsPayload
+		if err := env.UnmarshalPayload(&st); err != nil {
+			return
+		}
+		cs.statMu.Lock()
+		cs.downlinkLossPct = st.DownlinkLossPct
+		if st.DownlinkRMS > 0 {
+			cs.downlinkRMS = st.DownlinkRMS
+		}
+		cs.statMu.Unlock()
+	}
+}
+
+func (cs *clientSession) handleUplinkPacket(pkt *protocol.AudioPacket) {
+	nowUS := time.Now().UnixMicro()
+
+	var toDeliver []*protocol.AudioPacket
+	cs.ulMu.Lock()
+	if pkt.IsFEC() {
+		if cs.ulFEC != nil {
+			recovered, err := cs.ulFEC.AddFEC(pkt)
+			if err == nil {
+				toDeliver = append(toDeliver, recovered...)
+			}
+		}
+	} else {
+		cs.ulReceived++
+		if !cs.ulInitialized {
+			cs.ulInitialized = true
+			cs.ulBaseSeq = pkt.Seq
+			cs.ulHighestSeq = pkt.Seq
+		} else if int32(pkt.Seq-cs.ulHighestSeq) > 0 {
+			cs.ulHighestSeq = pkt.Seq
+		}
+		if !cs.ulHasTiming {
+			cs.ulHasTiming = true
+			cs.ulLastArrivalUS = nowUS
+			cs.ulLastPacketTS = pkt.TimestampUS
+		} else {
+			dArr := float64(nowUS - cs.ulLastArrivalUS)
+			dTS := float64(int64(pkt.TimestampUS) - int64(cs.ulLastPacketTS))
+			cs.ulJitterUS += (math.Abs(dArr-dTS) - cs.ulJitterUS) / 16.0
+			cs.ulLastArrivalUS = nowUS
+			cs.ulLastPacketTS = pkt.TimestampUS
+		}
+		if !pkt.IsOpus() {
+			cs.ulRMS = pcm16RMS(pkt.Payload)
+		}
+		toDeliver = append(toDeliver, pkt)
+
+		if cs.ulFEC != nil {
+			recovered := cs.ulFEC.AddData(pkt)
+			toDeliver = append(toDeliver, recovered...)
+		}
+	}
+	cs.ulMu.Unlock()
+
+	if cs.server.cb.OnUplinkAudio != nil {
+		sessSnap := cs.snapshot()
+		for _, p := range toDeliver {
+			cs.server.cb.OnUplinkAudio(sessSnap, p)
+		}
+	}
+}
+
+func (cs *clientSession) sendControl(ctrl *protocol.ControlPayload) error {
+	env, err := protocol.NewControlEnvelope(protocol.MsgTypeControl, cs.nextCtrlSeq(), time.Now().UnixMicro(), ctrl)
+	if err != nil {
+		return err
+	}
+	return cs.sw.WriteControl(env)
+}
+
+func (cs *clientSession) sendDownlinkPCM(pcm []byte, channels uint8, timestampUS uint64) error {
+	if timestampUS == 0 {
+		timestampUS = uint64(time.Now().UnixMicro())
+	}
+
+	cs.dlMu.Lock()
+	defer cs.dlMu.Unlock()
+
+	pkt := &protocol.AudioPacket{
+		Version:     protocol.ProtocolVersion,
+		Flags:       protocol.FlagDownlink,
+		Channels:    channels,
+		SessionID:   cs.id,
+		Seq:         cs.dlSeq,
+		TimestampUS: timestampUS,
+		Payload:     pcm,
+	}
+	cs.dlSeq++
+	cs.dlRMS = pcm16RMS(pcm)
+
+	if err := cs.transmitAudioLocked(pkt); err != nil {
+		return err
+	}
+
+	if cs.dlFEC != nil {
+		if fecPkt := cs.dlFEC.AddPacket(pkt); fecPkt != nil {
+			if err := cs.transmitAudioLocked(fecPkt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (cs *clientSession) transmitAudioLocked(pkt *protocol.AudioPacket) error {
+	cs.infoMu.RLock()
+	mode := cs.info.Transport
+	peer := cs.peer
+	cs.infoMu.RUnlock()
+
+	if mode == protocol.TransportTCP {
+		return cs.sw.WriteAudio(pkt)
+	}
+	if peer == nil {
+		return ErrUDPPeerNotReady
+	}
+	n, err := pkt.EncodeTo(cs.dlUDPBuf)
+	if err != nil {
+		return err
+	}
+	_, err = cs.server.udpConn.WriteToUDP(cs.dlUDPBuf[:n], peer)
+	return err
+}
+
+func (cs *clientSession) pingLoop() {
+	ticker := time.NewTicker(cs.server.cfg.PingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-cs.ctx.Done():
+			return
+		case now := <-ticker.C:
+			ts := now.UnixMicro()
+			env, err := protocol.NewControlEnvelope(protocol.MsgTypePing, cs.nextCtrlSeq(), ts, protocol.PingPongPayload{
+				ClientTsUS: ts,
+				ServerTsUS: 0,
+			})
+			if err == nil {
+				if err := cs.sw.WriteControl(env); err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (cs *clientSession) statsLoop() {
+	ticker := time.NewTicker(cs.server.cfg.StatsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-cs.ctx.Done():
+			return
+		case now := <-ticker.C:
+			stats := cs.computeStats()
+			env, err := protocol.NewControlEnvelope(protocol.MsgTypeStats, cs.nextCtrlSeq(), now.UnixMicro(), stats)
+			if err == nil {
+				if err := cs.sw.WriteControl(env); err != nil {
+					return
+				}
+			}
+			if cs.server.cb.OnStats != nil {
+				cs.server.cb.OnStats(cs.snapshot(), &stats)
+			}
+		}
+	}
+}
+
+func (cs *clientSession) computeStats() protocol.StatsPayload {
+	cs.ulMu.Lock()
+	var ulLossPct float64
+	if cs.ulInitialized {
+		expected := int64(int32(cs.ulHighestSeq-cs.ulBaseSeq)) + 1
+		var fecRec uint64
+		if cs.ulFEC != nil {
+			fecRec = cs.ulFEC.RecoveredCount()
+		}
+		if expected > 0 {
+			delivered := cs.ulReceived + fecRec
+			if uint64(expected) > delivered {
+				ulLossPct = (float64(uint64(expected)-delivered) / float64(expected)) * 100.0
+			}
+		}
+	}
+	ulJitterMS := cs.ulJitterUS / 1000.0
+	ulRMS := cs.ulRMS
+	cs.ulMu.Unlock()
+
+	cs.dlMu.Lock()
+	dlRMS := cs.dlRMS
+	cs.dlMu.Unlock()
+
+	cs.statMu.Lock()
+	rttMS := cs.rttMS
+	dlLossPct := cs.downlinkLossPct
+	if cs.downlinkRMS > 0 {
+		dlRMS = cs.downlinkRMS
+	}
+	cs.statMu.Unlock()
+
+	return protocol.StatsPayload{
+		RTTMS:           rttMS,
+		UplinkLossPct:   ulLossPct,
+		UplinkJitterMS:  ulJitterMS,
+		DownlinkLossPct: dlLossPct,
+		UplinkRMS:       ulRMS,
+		DownlinkRMS:     dlRMS,
+	}
+}
+
+func generateSessionID() uint32 {
+	var b [4]byte
+	for {
+		if _, err := rand.Read(b[:]); err == nil {
+			id := binary.BigEndian.Uint32(b[:])
+			if id != 0 {
+				return id
+			}
+		} else {
+			id := uint32(time.Now().UnixNano())
+			if id != 0 {
+				return id
+			}
+		}
+	}
+}
+
+// pcm16RMS computes normalized root-mean-square amplitude in [0.0, 1.0] for PCM16LE samples.
+func pcm16RMS(pcm []byte) float64 {
+	nSamples := len(pcm) / 2
+	if nSamples == 0 {
+		return 0
+	}
+	var sumSq float64
+	for i := 0; i < nSamples*2; i += 2 {
+		s := int16(binary.LittleEndian.Uint16(pcm[i : i+2]))
+		norm := float64(s) / 32768.0
+		sumSq += norm * norm
+	}
+	return math.Sqrt(sumSq / float64(nSamples))
+}

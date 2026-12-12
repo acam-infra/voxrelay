@@ -1,0 +1,65 @@
+main:
+  push:
+    - name: windows-desktop
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      docker:
+        image: golang:1.26-bookworm
+      env:
+        GOPROXY: https://goproxy.cn,direct
+        CGO_ENABLED: "0"
+      stages:
+        - name: go-version
+          script: |
+            go version
+        - name: go-tidy-and-test
+          script: |
+            set -euo pipefail
+            cd desktop
+            go mod tidy
+            go test -v ./internal/protocol/... ./internal/transport/... ./internal/audio/...
+        - name: build-windows-binaries
+          script: |
+            set -euo pipefail
+            cd desktop
+            mkdir -p ../dist
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../dist/voxrelay.exe ./cmd/voxrelay
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/voxrelay-cli.exe ./cmd/voxrelay-cli
+            ls -lh ../dist/
+
+    - name: android-client
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      docker:
+        image: eclipse-temurin:21-jdk-jammy
+      env:
+        ANDROID_HOME: /opt/android-sdk
+        ANDROID_SDK_ROOT: /opt/android-sdk
+        GRADLE_VERSION: "8.11.1"
+      stages:
+        - name: install-android-sdk-and-gradle
+          script: |
+            set -euo pipefail
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends curl unzip git ca-certificates
+            mkdir -p /opt/android-sdk/cmdline-tools
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d /opt/android-sdk/cmdline-tools
+            mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest
+            rm -f /tmp/cmdline-tools.zip
+            yes | /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/opt/android-sdk --licenses >/dev/null || true
+            /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/opt/android-sdk \
+              "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+            curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip
+            unzip -q /tmp/gradle.zip -d /opt
+            rm -f /tmp/gradle.zip
+            ln -sf "/opt/gradle-${GRADLE_VERSION}/bin/gradle" /usr/local/bin/gradle
+            gradle --version
+        - name: test-and-build-apk
+          script: |
+            set -euo pipefail
+            cd android
+            gradle --no-daemon testDebugUnitTest assembleDebug
+            ls -lh app/build/outputs/apk/debug/
